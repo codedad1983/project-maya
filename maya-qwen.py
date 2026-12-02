@@ -11,6 +11,7 @@
 其余一切（参数、流程、TUI、服务启动）都由原版 maya.main() 负责，行为逐字不变。
 
 调用本入口即生效（没有 enabled 开关）：不调用 maya-qwen.py 就完全透明。
+原配置有 exe / vision.exe 时发现得到 Strata 引擎就替换，发现不到保持原样；没有则不补。
 原始代码 maya.py / serve/ / tools/ 一行未改。
 """
 from __future__ import annotations
@@ -37,7 +38,7 @@ def _make_wrapper(original):
                 print("[qwen-overlay] 已覆盖 " + str(cfg_path.name), flush=True)
                 for c in changes:
                     print("  " + c, flush=True)
-        except Exception as e:                      # 外挂绝不阻塞 setup
+        except Exception as e:                      # 外挂不阻塞 setup，失败时配置保持原样
             print(f"[qwen-overlay] 覆盖失败，配置保持原样: {e}", file=sys.stderr, flush=True)
         return cfg_path
 

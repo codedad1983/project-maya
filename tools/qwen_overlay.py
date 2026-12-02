@@ -14,7 +14,9 @@ KV 等一律不动），缺少的按 setup 默认值补齐，多余的删除。�
   - 只对 Qwen 的两个 config stem 生效，其他文件一律原样放行；
   - 调用即生效，没有 enabled 开关；不调用就完全透明；
   - apply() 是纯函数，返回新 dict 和改动描述，绝不原地改入参；
-  - 任何异常（规则坏、JSON 坏）都原样放行并给出原因，不让外挂破坏配置。
+  - 原配置有 exe / vision.exe 时：发现到 Strata 可执行文件就替换，发现不到保持原样；
+    原配置没有这两个字段就不补；
+  - JSON 读不出来时原样放行，不让外挂把已有配置写坏。
 
     python tools/qwen_overlay.py apply --dry-run
 """
@@ -59,7 +61,7 @@ RULES: dict = {
             {"flag": "--max-context"},
             {"flag": "--kv", "default": "int8"},
             {"flag": "--resident-experts", "bool": True},
-            {"flag": "--vision", "bool": True},
+            {"flag": "--vision"},   # 有就保留、没有不补；与配置里有没有 vision 段无关
             {"flag": "--vram-reserve-mib", "default": "700"},
         ],
     },
@@ -283,12 +285,13 @@ def apply(cfg: dict, stem: str, rules: dict) -> tuple[dict, list[str]]:
 
     exe = rules.get("exe")
     if isinstance(exe, str) and exe.strip():
+        old = out.get("exe")
+        has_exe = isinstance(old, str) and bool(old.strip())
         new = _expand_placeholders(exe, stem, cfg)
-        if new:
-            old = out.get("exe")
-            if old != new:
-                out["exe"] = new
-                changes.append(f"exe: {old!r} -> {new!r}")
+        # 只在原配置已有 exe 且确实发现到新引擎时替换；发现不到或本来没有就保持原样
+        if new and has_exe and old != new:
+            out["exe"] = new
+            changes.append(f"exe: {old!r} -> {new!r}")
 
     env = rules.get("env")
     if isinstance(env, dict) and env:
@@ -314,15 +317,16 @@ def apply(cfg: dict, stem: str, rules: dict) -> tuple[dict, list[str]]:
                 changes.append(f"args: {before} -> {args}")
 
     vision = rules.get("vision")
-    if isinstance(vision, dict):
+    if isinstance(vision, dict) and isinstance(vision.get("exe"), str) and vision["exe"].strip():
         v = out.get("vision")
-        if isinstance(v, dict) and isinstance(vision.get("exe"), str) and vision["exe"].strip():
+        if isinstance(v, dict):
+            old = v.get("exe")
+            has_vision_exe = isinstance(old, str) and bool(old.strip())
             new = _expand_placeholders(vision["exe"], stem, cfg)
-            if new:
-                old = v.get("exe")
-                if old != new:
-                    v["exe"] = new
-                    changes.append(f"vision.exe: {old!r} -> {new!r}")
+            # 同上：发现到才替换，发现不到或本来没有就不动
+            if new and has_vision_exe and old != new:
+                v["exe"] = new
+                changes.append(f"vision.exe: {old!r} -> {new!r}")
 
     return out, changes
 
@@ -372,7 +376,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     total = 0
     for t in targets:
-        changes = apply_file(t, rules=rules, dry_run=a.dry_run)
+        try:
+            changes = apply_file(t, rules=rules, dry_run=a.dry_run)
+        except OverlayError as e:
+            print(f"{t.name}: 外挂应用失败: {e}", file=sys.stderr)
+            return 1
         tag = "DRY-RUN " if a.dry_run else ""
         print(f"{tag}{t.name}:")
         for c in changes:

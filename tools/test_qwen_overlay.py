@@ -152,13 +152,20 @@ class EngineDiscovery(unittest.TestCase):
                 patch.object(O, "ROOT", self.d / "no-such-root"):
             self.assertEqual(O.engine_exe(), str(exe.resolve()))
 
-    def test_unresolved_placeholder_leaves_config_untouched(self):
+    def test_unresolved_engine_leaves_exe_untouched(self):
         with patch.dict(os.environ, {O.ENGINE_ENV: "", "PATH": ""}), \
                 patch.object(O, "ROOT", self.d / "no-such-root"):
             self.assertIsNone(O.engine_exe())
             cfg = cfg_sample()
             new, changes = O.apply(cfg, "maya-cyber-frost", {"exe": "{ENGINE}"})
             self.assertEqual(new, cfg)
+            self.assertEqual(changes, [])
+
+    def test_unresolved_engine_is_ok_when_config_has_no_exe(self):
+        with patch.dict(os.environ, {O.ENGINE_ENV: "", "PATH": ""}), \
+                patch.object(O, "ROOT", self.d / "no-such-root"):
+            new, changes = O.apply({"args": []}, "maya-cyber-frost", {"exe": "{ENGINE}"})
+            self.assertEqual(new, {"args": []})
             self.assertEqual(changes, [])
 
     def test_engine_placeholder_uses_discovered_exe(self):
@@ -251,6 +258,17 @@ class PlatformDirs(unittest.TestCase):
 class RulesAndFiles(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())
+        # 默认 RULES 会把 exe / vision.exe 换成发现到的 Strata 可执行文件；
+        # 这里造一对可发现的假二进制，让用例不依赖本机是否真的装了 Strata。
+        self.engine = self.d / O.ENGINE_NAMES[-1]
+        self.vision = self.d / O.VISION_NAMES[-1]
+        self.engine.touch()
+        self.vision.touch()
+        env = patch.dict(os.environ, {O.ENGINE_ENV: str(self.engine),
+                                      O.VISION_ENV: str(self.vision)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
 
     def tearDown(self):
         shutil.rmtree(self.d, ignore_errors=True)
@@ -319,13 +337,64 @@ class RulesAndFiles(unittest.TestCase):
             self.assertNotIn(path_flag, new["args"])
 
     def test_canonical_drops_duplicate_flags_and_is_idempotent(self):
-        cfg = {"args": ["--kv", "int8", "--kv", "q8_0", "--vision", "--vision"]}
+        cfg = {"args": ["--kv", "int8", "--kv", "q8_0", "--vision", "--vision"],
+               "vision": {"exe": "old"}}
         first, _ = O.apply(cfg, "maya-cyber-frost", O.RULES)
         self.assertEqual(first["args"].count("--kv"), 1)
         self.assertEqual(first["args"].count("--vision"), 1)
         second, changes = O.apply(first, "maya-cyber-frost", O.RULES)
         self.assertEqual(second, first)
         self.assertEqual(changes, [])
+
+    def test_missing_engine_keeps_original_exe(self):
+        with patch.dict(os.environ, {O.ENGINE_ENV: str(self.d / "no-engine")}):
+            new, changes = O.apply(cfg_sample(), "maya-cyber-frost", O.RULES)
+        self.assertEqual(new["exe"], cfg_sample()["exe"])
+        self.assertFalse(any(c.startswith("exe:") for c in changes))
+        self.assertIn("--spec-min-p", new["args"])   # exe 不动，args 照常收敛
+
+    def test_missing_vision_binary_keeps_original_vision_exe(self):
+        with patch.dict(os.environ, {O.VISION_ENV: str(self.d / "no-vision")}):
+            new, changes = O.apply(cfg_sample(), "maya-cyber-frost", O.RULES)
+        self.assertEqual(new["vision"]["exe"], cfg_sample()["vision"]["exe"])
+        self.assertFalse(any(c.startswith("vision.exe:") for c in changes))
+
+    def test_no_exe_is_not_added(self):
+        cfg = {"args": ["--kv", "int8"]}
+        new, _ = O.apply(cfg, "maya-cyber-frost", O.RULES)
+        self.assertNotIn("exe", new)
+
+    def test_no_vision_exe_is_not_added(self):
+        cfg = {"args": ["--vision"], "vision": {"mmproj": "m.gguf"}}
+        new, _ = O.apply(cfg, "maya-cyber-frost", O.RULES)
+        self.assertNotIn("exe", new["vision"])
+
+    def test_vision_flag_is_independent_of_vision_section(self):
+        # --vision 只看原配置 args：有就原样保留，与 vision 段和 vision 二进制都无关
+        cfg = {"exe": cfg_sample()["exe"], "args": ["--pack", "/m", "--vision"]}
+        with patch.dict(os.environ, {O.VISION_ENV: str(self.d / "no-vision")}):
+            new, _ = O.apply(cfg, "maya-cyber-frost", O.RULES)
+        self.assertNotIn("vision", new)
+        self.assertIn("--vision", new["args"])
+
+    def test_vision_flag_is_not_added_when_absent(self):
+        cfg = {"exe": cfg_sample()["exe"], "args": ["--pack", "/m"],
+               "vision": {"exe": "old"}}
+        new, _ = O.apply(cfg, "maya-cyber-frost", O.RULES)
+        self.assertNotIn("--vision", new["args"])
+        self.assertEqual(new["vision"]["exe"], str(self.vision))
+
+    def test_vision_section_without_exe_keeps_vision_flag_and_needs_no_vision_binary(self):
+        cfg = {"exe": cfg_sample()["exe"], "args": ["--vision"], "vision": {"mmproj": "m.gguf"}}
+        with patch.dict(os.environ, {O.VISION_ENV: str(self.d / "no-vision")}):
+            new, _ = O.apply(cfg, "maya-cyber-frost", O.RULES)
+        self.assertIn("--vision", new["args"])
+        self.assertNotIn("exe", new["vision"])
+
+    def test_cli_reports_overlay_error(self):
+        with patch.object(O, "apply_file", side_effect=O.OverlayError("bad rules")), \
+                patch.object(O, "configs", return_value=[Path("maya-cyber-frost.json")]):
+            self.assertEqual(O.main(["apply"]), 1)
 
     def test_bad_match_raises_overlay_error(self):
         with patch.object(O, "RULES", {"match": "maya-cyber-frost"}):
@@ -395,6 +464,13 @@ class Wrapper(unittest.TestCase):
             applied.assert_called_once_with(cfg_path)
         finally:
             shutil.rmtree(d, ignore_errors=True)
+
+    def test_wrapper_overlay_error_does_not_break_setup(self):
+        m = load_wrapper()
+        cfg_path = Path("x.json")
+        with patch.object(m.O, "apply_file", side_effect=m.O.OverlayError("bad rules")), \
+                patch.object(m, "_original_write_config_qwen", return_value=cfg_path):
+            self.assertEqual(m._installed_write_config_qwen(), cfg_path)
 
     def test_wrapper_overlay_failure_does_not_break_setup(self):
         m = load_wrapper()

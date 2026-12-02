@@ -19,10 +19,14 @@
 - `exe`：整体替换引擎路径。默认 `{ENGINE}`，表示**程序化发现**引擎，不在代码里写死路径。
   发现顺序：`MAYA_QWEN_EXE` 环境变量 → 项目内构建目录 → `PATH`。也可用 `{ROOT}`（项目根）、
   `{stem}`（配置名）、`{ENGINE_DIR}`（引擎所在目录）、`{VISION}` 占位符，或直接写字符串覆盖。
-  发现不到引擎时该项不生效（保留原配置的 exe），不会写入假路径。
-- `vision.exe`：可选，替换视觉编码器路径，默认 `{VISION}`（环境变量 `MAYA_QWEN_VISION_EXE`
+  原配置**有** `exe` 时：发现到 `strata` / `strata.exe` 就替换，发现不到保持原样；
+  原配置本来没有 `exe` 则不补，不报错也不中止 setup。
+- `vision.exe`：替换视觉编码器路径，默认 `{VISION}`（环境变量 `MAYA_QWEN_VISION_EXE`
   最高优先，其后依次找 `build-vision[-hip]/bin/` 和引擎的构建目录 `build[-hip]/`——
-  有些构建把视觉编码器和引擎放在同一个目录）。删掉这个键就不动它。
+  有些构建把视觉编码器和引擎放在同一个目录）。原配置**有** `vision.exe` 时同样：
+  发现到 `strata-vision-hip` / `strata-vision-hip.exe` 就替换，发现不到保持原样；
+  原配置没有 `vision` 段或没有 `vision.exe` 则不补。删掉这个键就不动它。
+  `vision.exe` 的替换与 args 里的 `--vision` 无关。
 - `env`：合并进配置的 env；当前为空，不往配置里塞示例变量。
 - `args.canonical`：权威 flag 清单，按 Strata 生成的 `strata-swift-iq3_s.json`
   对齐（`setup.py` 调用 `strata_control/setup_config.py`）。只作用于 `args`，不碰其他字段：
@@ -30,8 +34,9 @@
     （`--pack` / `--native` / `--ple-gguf` / `--expert-profile` / `--mtp` 的路径，
     `--max-context`、`--kv`、`--vram-reserve-mib` 的数值都不覆盖）；
   - **缺失补充**：原配置没有的按 setup 默认值补上 `--expert-cache auto`、`--prefill auto`、
-    `--spec 4`、`--spec-min-p 0.5`、`--kv int8`、`--resident-experts`、`--vision`、
+    `--spec 4`、`--spec-min-p 0.5`、`--kv int8`、`--resident-experts`、
     `--vram-reserve-mib 700`；路径类 flag 没有默认值，缺失时不补，绝不凭空造路径；
+    `--vision` 是例外：只看原配置的 args，有就保留、没有就不加，与 `vision` 段无关；
   - **多余删除**：清单外的 flag（如项目原版的 `--ple-io`、旧的 `--kv-resident`、
     `--resident-budget-gib`、`--mmap-experts`、`--mtp-max-t`）连同其值一起删除，重复项只留第一组；
   - **顺序**：最终按清单排列：`--pack` / `--native` / `--ple-gguf` / `--expert-profile` /
@@ -104,7 +109,8 @@ python -m unittest tools.test_setup_qwen tools.test_maya_quants
 
 ## 4. 已知边界
 
-- 无 GPU / 无 nvcc，本机不验证推理正确性；exe 路径写错时 setup 仍成功，启动引擎才报错。
+- 无 GPU / 无 nvcc，本机不验证推理正确性；发现不到规定的可执行文件名时配置保持原样、
+  setup 继续，问题要到启动引擎时才暴露；找到路径后也不验证它能否真正启动。
 - `maya-qwen.py` 的包装函数由 `tools/qwen_overlay.py` 外的 `_make_wrapper` 生成，
   用 `*args, **kwargs` 透传；上游改 `write_config_qwen` 签名时通常无需改。
 - 上游若改了 Qwen 配置的文件名，`qwen_overlay.STEMS` 与 `RULES["match"]` 要同步；有测试覆盖会暴露。
