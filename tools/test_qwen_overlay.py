@@ -1,7 +1,8 @@
 """tools/test_qwen_overlay.py - tools/qwen_overlay.py 与 maya-qwen.py 的测试。
 
 外挂是新增文件，不改 maya.py / serve/ / tools/ 已有代码。这里验证：规则内嵌在
-qwen_overlay.py 的 RULES 里（无需单独 json）、只在 Qwen 的两个 config 上生效、
+qwen_overlay.py 的 RULES 里（无需单独 json）、调用即生效（无 enabled 开关）、
+只在 Qwen 的两个 config 上生效、
 exe/args/env/vision 的覆盖语义、幂等、坏规则不破坏配置、CLI 的 dry-run、
 以及 wrapper 确实在 write_config_qwen 写盘后应用了规则。
 
@@ -35,8 +36,7 @@ def load_wrapper():
     return _WRAPPER_CACHE["m"]
 
 
-RULES = {"enabled": True,
-         "match": ["maya-cyber-frost", "maya-qwen-ud-iq2_xs"],
+RULES = {"match": ["maya-cyber-frost", "maya-qwen-ud-iq2_xs"],
          "exe": "D:/my/maya-qwen.exe",
          "env": {"MY_TOKEN": "secret"},
          "args": {"set": {"--kv": "q8_0", "--spec": "8"},
@@ -78,26 +78,26 @@ class Apply(unittest.TestCase):
 
     def test_set_adds_missing_flag_pair(self):
         cfg = {"args": ["--pack", "/m"]}
-        new, _ = O.apply(cfg, "maya-cyber-frost", {"enabled": True, "args": {"set": {"--kv": "q8_0"}}})
+        new, _ = O.apply(cfg, "maya-cyber-frost", {"args": {"set": {"--kv": "q8_0"}}})
         self.assertEqual(new["args"], ["--pack", "/m", "--kv", "q8_0"])
 
     def test_drop_removes_boolean_flag_token_only(self):
         cfg = {"args": ["--pack", "/m", "--vision", "--kv", "int8"]}
-        new, _ = O.apply(cfg, "maya-cyber-frost", {"enabled": True, "args": {"drop": ["--vision"]}})
+        new, _ = O.apply(cfg, "maya-cyber-frost", {"args": {"drop": ["--vision"]}})
         self.assertEqual(new["args"], ["--pack", "/m", "--kv", "int8"])
 
     def test_drop_removes_flag_with_its_value(self):
         cfg = {"args": ["--pack", "/m", "--ple-io", "mmap", "--kv", "int8"]}
-        new, _ = O.apply(cfg, "maya-cyber-frost", {"enabled": True, "args": {"drop": ["--ple-io"]}})
+        new, _ = O.apply(cfg, "maya-cyber-frost", {"args": {"drop": ["--ple-io"]}})
         self.assertEqual(new["args"], ["--pack", "/m", "--kv", "int8"])
 
     def test_order_is_drop_then_set_then_append(self):
-        rules = {"enabled": True, "args": {"drop": ["--kv"], "set": {"--kv": "new"}, "append": ["--tail"]}}
+        rules = {"args": {"drop": ["--kv"], "set": {"--kv": "new"}, "append": ["--tail"]}}
         new, _ = O.apply({"args": ["--kv", "old", "--pack", "/m"]}, "maya-cyber-frost", rules)
         self.assertEqual(new["args"], ["--pack", "/m", "--kv", "new", "--tail"])
 
     def test_placeholders(self):
-        rules = {"enabled": True, "exe": "{ROOT}/engines/{stem}.exe"}
+        rules = {"exe": "{ROOT}/engines/{stem}.exe"}
         new, _ = O.apply({"exe": "old"}, "maya-cyber-frost-hip", rules)
         self.assertEqual(new["exe"], str(ROOT / "engines" / "maya-cyber-frost-hip.exe"))
 
@@ -114,11 +114,11 @@ class Apply(unittest.TestCase):
 
     def test_change_log_shows_old_and_new_env_value(self):
         _, changes = O.apply({"args": [], "env": {"K": "old"}}, "maya-cyber-frost",
-                             {"enabled": True, "env": {"K": "new"}})
+                             {"env": {"K": "new"}})
         self.assertIn("env.K: 'old' -> 'new'", changes)
 
     def test_bool_values_become_on_off(self):
-        rules = {"enabled": True, "args": {"set": {"--flag": True}}, "env": {"B": False}}
+        rules = {"args": {"set": {"--flag": True}}, "env": {"B": False}}
         new, _ = O.apply({"args": [], "env": {}}, "maya-cyber-frost", rules)
         self.assertEqual(new["args"], ["--flag", "on"])
         self.assertEqual(new["env"], {"B": "off"})
@@ -129,8 +129,10 @@ class EngineDiscovery(unittest.TestCase):
 
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())
-        self.env_keys = (O.ENGINE_ENV, O.VISION_ENV, "PATH")
+        self.env_keys = (O.ENGINE_ENV, O.VISION_ENV, O.BACKEND_ENV, "ROCM_PATH", "HIP_PATH", "PATH")
         self.saved = {k: os.environ.get(k) for k in self.env_keys}
+        for k in self.env_keys[:-1]:                 # 平台信号也要清掉，测试才能跨机器复现
+            os.environ.pop(k, None)
 
     def tearDown(self):
         shutil.rmtree(self.d, ignore_errors=True)
@@ -141,7 +143,7 @@ class EngineDiscovery(unittest.TestCase):
                 os.environ[k] = v
 
     def test_explicit_env_exe_wins(self):
-        exe = self.d / "maya-qwen.exe"
+        exe = self.d / O.ENGINE_NAMES[0]
         exe.touch()
         with patch.dict(os.environ, {O.ENGINE_ENV: str(exe), O.VISION_ENV: ""}):
             self.assertEqual(O.engine_exe(), str(exe))
@@ -174,7 +176,7 @@ class EngineDiscovery(unittest.TestCase):
                 patch.object(O, "ROOT", self.d / "no-such-root"):
             self.assertIsNone(O.engine_exe())
             cfg = cfg_sample()
-            new, changes = O.apply(cfg, "maya-cyber-frost", {"enabled": True, "exe": "{ENGINE}"})
+            new, changes = O.apply(cfg, "maya-cyber-frost", {"exe": "{ENGINE}"})
             self.assertEqual(new, cfg)
             self.assertEqual(changes, [])
 
@@ -182,8 +184,76 @@ class EngineDiscovery(unittest.TestCase):
         exe = self.d / O.ENGINE_NAMES[-1]
         exe.touch()
         with patch.dict(os.environ, {O.ENGINE_ENV: str(exe)}):
-            new, changes = O.apply({"exe": "old"}, "maya-cyber-frost", {"enabled": True, "exe": "{ENGINE}"})
+            new, changes = O.apply({"exe": "old"}, "maya-cyber-frost", {"exe": "{ENGINE}"})
         self.assertEqual(new["exe"], str(exe))
+        self.assertEqual(len(changes), 1)
+
+
+class PlatformDirs(unittest.TestCase):
+    """AMD(HIP) 平台目录名参照源项目：build-hip / build，视觉 build-vision-hip/bin。"""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.env_keys = (O.ENGINE_ENV, O.VISION_ENV, O.BACKEND_ENV, "ROCM_PATH", "HIP_PATH", "PATH")
+        self.saved = {k: os.environ.get(k) for k in self.env_keys}
+        for k in self.env_keys[:-1]:                 # 清掉显式路径与平台信号（PATH 在用例里按需清空）
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _touch(self, rel: Path) -> Path:
+        p = self.d / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+        return p
+
+    def test_hip_config_selects_build_hip(self):
+        exe = self._touch(Path("build-hip") / O.ENGINE_NAMES[-1])
+        with patch.object(O, "ROOT", self.d), patch.dict(os.environ, {"PATH": ""}):
+            self.assertEqual(O.engine_exe({"backend": "hip"}, "maya-cyber-frost"), str(exe))
+
+    def test_cuda_config_selects_build(self):
+        exe = self._touch(Path("build") / O.ENGINE_NAMES[-1])
+        self._touch(Path("build-hip") / O.ENGINE_NAMES[-1])   # 两个都在时 CUDA 必须用 build
+        with patch.object(O, "ROOT", self.d), patch.dict(os.environ, {"PATH": ""}):
+            self.assertEqual(O.engine_exe({}, "maya-cyber-frost"), str(exe))
+
+    def test_hip_filename_suffix_selects_build_hip(self):
+        exe = self._touch(Path("build-hip") / O.ENGINE_NAMES[-1])
+        with patch.object(O, "ROOT", self.d), patch.dict(os.environ, {"PATH": ""}):
+            self.assertEqual(O.engine_exe({}, "maya-cyber-frost-hip"), str(exe))
+
+    def test_rocm_env_signals_amd(self):
+        exe = self._touch(Path("build-hip") / O.ENGINE_NAMES[-1])
+        with patch.object(O, "ROOT", self.d), \
+                patch.dict(os.environ, {"ROCM_PATH": "/rocm", "PATH": ""}):
+            self.assertTrue(O.is_hip())
+            self.assertEqual(O.engine_exe(), str(exe))
+
+    def test_explicit_backend_overrides_rocm_env(self):
+        exe = self._touch(Path("build") / O.ENGINE_NAMES[-1])
+        with patch.object(O, "ROOT", self.d), \
+                patch.dict(os.environ, {"ROCM_PATH": "/rocm", O.BACKEND_ENV: "cuda", "PATH": ""}):
+            self.assertFalse(O.is_hip({"backend": "hip"}, "maya-cyber-frost-hip"))
+            self.assertEqual(O.engine_exe(), str(exe))
+
+    def test_hip_vision_selects_build_vision_hip(self):
+        exe = self._touch(Path("build-vision-hip") / "bin" / O.VISION_NAMES[-1])
+        with patch.object(O, "ROOT", self.d), patch.dict(os.environ, {"PATH": ""}):
+            self.assertEqual(O.vision_exe({"backend": "hip"}), str(exe))
+
+    def test_apply_uses_config_backend_for_placeholders(self):
+        self._touch(Path("build-hip") / O.ENGINE_NAMES[-1])
+        with patch.object(O, "ROOT", self.d), patch.dict(os.environ, {"PATH": ""}):
+            new, changes = O.apply({"exe": "old", "backend": "hip"}, "maya-cyber-frost",
+                                   {"exe": "{ENGINE}"})
+        self.assertEqual(new["exe"], str(self.d / "build-hip" / O.ENGINE_NAMES[-1]))
         self.assertEqual(len(changes), 1)
 
 
@@ -198,14 +268,26 @@ class RulesAndFiles(unittest.TestCase):
         self.assertIsInstance(O.RULES, dict)
         self.assertFalse((ROOT / "tools" / "qwen-overlay.json").exists())
 
-    def test_disabled_rules_return_none(self):
-        with patch.object(O, "RULES", {"enabled": False}):
-            self.assertIsNone(O.load_rules())
-        with patch.object(O, "RULES", {}):
-            self.assertIsNone(O.load_rules())
+    def test_calling_overlay_is_the_only_switch(self):
+        # 调用即生效：没有 enabled 键，load_rules() 直接返回规则本身
+        self.assertNotIn("enabled", O.RULES)
+        self.assertIs(O.load_rules(), O.RULES)
+        self.assertEqual(O.load_rules({}), {})
+
+    def test_non_dict_rules_raise_overlay_error(self):
+        for bad in (None, "bad", []):
+            with self.subTest(bad=bad), patch.object(O, "RULES", bad):
+                with self.assertRaises(O.OverlayError):
+                    O.load_rules()
+
+    def test_default_rules_apply_without_explicit_rules(self):
+        cfg = self.d / "maya-cyber-frost.json"
+        cfg.write_text(json.dumps(cfg_sample()), encoding="utf-8")
+        self.assertTrue(O.apply_file(cfg))          # 不传 rules，用模块内嵌 RULES 即可生效
+        self.assertIn("--my-flag", json.loads(cfg.read_text())["args"])
 
     def test_bad_match_raises_overlay_error(self):
-        with patch.object(O, "RULES", {"enabled": True, "match": "maya-cyber-frost"}):
+        with patch.object(O, "RULES", {"match": "maya-cyber-frost"}):
             with self.assertRaises(O.OverlayError):
                 O.load_rules()
 

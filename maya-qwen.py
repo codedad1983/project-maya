@@ -10,7 +10,7 @@
 外挂读回这个 json、按 tools/qwen_overlay.py 内嵌的 RULES 覆盖 exe/args/env/vision、再写回去。
 其余一切（参数、流程、TUI、服务启动）都由原版 maya.main() 负责，行为逐字不变。
 
-RULES['enabled']=False 时，这层完全透明：不读、不改、不打印。
+调用本入口即生效（没有 enabled 开关）：不调用 maya-qwen.py 就完全透明。
 原始代码 maya.py / serve/ / tools/ 一行未改。
 """
 from __future__ import annotations

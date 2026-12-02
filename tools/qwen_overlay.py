@@ -9,7 +9,7 @@
 
 设计要点：
   - 只对 Qwen 的两个 config stem 生效，其他文件一律原样放行；
-  - 规则默认 enabled=False，关着的时候连读配置都不做；
+  - 调用即生效，没有 enabled 开关；不调用就完全透明；
   - apply() 是纯函数，返回新 dict 和改动描述，绝不原地改入参；
   - 任何异常（规则坏、JSON 坏）都原样放行并给出原因，不让外挂破坏配置。
 
@@ -29,12 +29,11 @@ ROOT = Path(__file__).resolve().parents[1]
 STEMS = ("maya-cyber-frost", "maya-qwen-ud-iq2_xs")
 
 # ---------------------------------------------------------------- 规则（在这里改）
-# enabled=False 时外挂完全透明；要生效改成 True，并按需要填写下面的覆盖项。
+# 只要调用本模块（wrapper 或 CLI）规则就生效，没有 enabled 开关；不想介入就不调用。
 # 占位符：{ROOT}=项目根，{stem}=配置名（含 -hip 后缀），{ENGINE}=程序化发现的引擎可执行文件，
 # {ENGINE_DIR}=其所在目录，{VISION}=程序化发现的视觉编码器可执行文件。
 # 以下默认就用占位符，不在代码里写死任何本机绝对路径。
 RULES: dict = {
-    "enabled": False,
     "match": list(STEMS),
     "exe": "{ENGINE}",
     "vision": {"exe": "{VISION}"},
@@ -53,16 +52,47 @@ class OverlayError(ValueError):
 
 
 # ---------------------------------------------------------------- 引擎目录（程序化发现）
-# 与 maya.py:104 的 BUILD = ROOT / "build" 及 tools/_paths.py 的发现范式保持一致：
-# 先显式环境变量，再项目 build 目录，最后 PATH。找不到返回 None，规则里对应项就不生效。
+# 与源项目保持一致：select_build_backend() 把 HIP 的构建目录设为 build-hip（CUDA 为 build），
+# write_config_qwen() 在 AMD 时写 backend="hip" 并给配置名加 -hip 后缀，视觉编码器则来自
+# build-vision/bin（切后端前会被挪成 build-vision-<后端>）。按同一组信号判断平台、决定目录；
+# 显式环境变量仍最高优先，找不到返回 None，规则里对应项就不生效。
 ENGINE_ENV = "MAYA_QWEN_EXE"
 VISION_ENV = "MAYA_QWEN_VISION_EXE"
-ENGINE_NAMES = ("maya-qwen.exe", "maya-qwen")
-VISION_NAMES = ("maya-vision.exe", "maya-vision")
+BACKEND_ENV = "MAYA_QWEN_BACKEND"        # 显式覆盖：hip/amd/rocm 或 cuda/nvidia
+ENGINE_NAMES = ("strata.exe", "strata")
+VISION_NAMES = ("strata-vision-hip.exe", "strata-vision-hip")
 
 
-def _find_executable(env: str, names: tuple[str, ...], *, fallback_dir: Path | None = None) -> str | None:
-    """按 环境变量 → 项目内构建目录 → PATH 的顺序定位可执行文件。"""
+def is_hip(cfg: dict | None = None, stem: str | None = None) -> bool:
+    """是否 AMD(HIP) 平台：显式覆盖 → 配置的 backend / 配置名 -hip → 本机 ROCm 环境。"""
+    explicit = os.environ.get(BACKEND_ENV, "").strip().lower()
+    if explicit in ("hip", "amd", "rocm"):
+        return True
+    if explicit in ("cuda", "nvidia"):
+        return False
+    if isinstance(cfg, dict) and cfg.get("backend") == "hip":
+        return True
+    if stem and stem.endswith("-hip"):
+        return True
+    return bool(os.environ.get("ROCM_PATH") or os.environ.get("HIP_PATH"))
+
+
+def build_dirs(cfg: dict | None = None, stem: str | None = None) -> tuple[Path, ...]:
+    """引擎的构建目录：HIP 先 build-hip，CUDA 先 build（另一个作为兜底）。"""
+    if is_hip(cfg, stem):
+        return ROOT / "build-hip", ROOT / "build"
+    return ROOT / "build", ROOT / "build-hip"
+
+
+def vision_dirs(cfg: dict | None = None, stem: str | None = None) -> tuple[Path, ...]:
+    """视觉编码器的构建目录：HIP 先 build-vision-hip/bin，再 build-vision/bin。"""
+    if is_hip(cfg, stem):
+        return ROOT / "build-vision-hip" / "bin", ROOT / "build-vision" / "bin"
+    return ROOT / "build-vision" / "bin", ROOT / "build-vision-hip" / "bin"
+
+
+def _find_executable(env: str, names: tuple[str, ...], *, fallback_dirs: tuple[Path, ...] = ()) -> str | None:
+    """按 环境变量 → 平台对应的项目构建目录 → PATH 的顺序定位可执行文件。"""
     explicit = os.environ.get(env)
     if explicit:
         p = Path(explicit).expanduser()
@@ -73,7 +103,7 @@ def _find_executable(env: str, names: tuple[str, ...], *, fallback_dir: Path | N
                 q = p / name
                 if q.is_file():
                     return str(q)
-    for base in ((fallback_dir,) if fallback_dir else ()):
+    for base in fallback_dirs:
         for name in names:
             q = Path(base) / name
             if q.is_file():
@@ -85,14 +115,14 @@ def _find_executable(env: str, names: tuple[str, ...], *, fallback_dir: Path | N
     return None
 
 
-def engine_exe() -> str | None:
-    """程序化定位 maya-qwen 引擎可执行文件；找不到返回 None。"""
-    return _find_executable(ENGINE_ENV, ENGINE_NAMES, fallback_dir=ROOT / "build")
+def engine_exe(cfg: dict | None = None, stem: str | None = None) -> str | None:
+    """程序化定位 strata 引擎可执行文件；找不到返回 None。"""
+    return _find_executable(ENGINE_ENV, ENGINE_NAMES, fallback_dirs=build_dirs(cfg, stem))
 
 
-def vision_exe() -> str | None:
+def vision_exe(cfg: dict | None = None, stem: str | None = None) -> str | None:
     """程序化定位视觉编码器；找不到返回 None（规则里的 {VISION} 就不替换）。"""
-    return _find_executable(VISION_ENV, VISION_NAMES, fallback_dir=ROOT / "build-vision" / "bin")
+    return _find_executable(VISION_ENV, VISION_NAMES, fallback_dirs=vision_dirs(cfg, stem))
 
 
 def _base_stem(stem: str) -> str:
@@ -103,14 +133,14 @@ def _base_stem(stem: str) -> str:
     return stem
 
 
-def load_rules(rules: dict | None = None) -> dict | None:
-    """校验并返回规则；未启用或结构不对时返回 None（= 不介入）。
+def load_rules(rules: dict | None = None) -> dict:
+    """校验并返回规则；结构不对时抛 OverlayError（外挂不会静默改坏配置）。
 
     rules=None 时读模块里的 RULES；显式传 dict 便于测试与外部调用。
     """
     src = RULES if rules is None else rules
-    if not isinstance(src, dict) or not src.get("enabled"):
-        return None
+    if not isinstance(src, dict):
+        raise OverlayError("RULES 必须是字典")
     match = src.get("match")
     if match is not None and (not isinstance(match, list) or
                               not all(isinstance(x, str) for x in match)):
@@ -167,7 +197,7 @@ def _set(args: list[str], pairs: dict) -> list[str]:
     return out
 
 
-def _expand_placeholders(value: str, stem: str) -> str | None:
+def _expand_placeholders(value: str, stem: str, cfg: dict | None = None) -> str | None:
     """展开 exe 路径占位符。发现不到引擎时返回 None（该项不生效，不写死任何路径）。"""
     def lookup(token: str) -> str | None:
         if token == "{ROOT}":
@@ -175,12 +205,12 @@ def _expand_placeholders(value: str, stem: str) -> str | None:
         if token == "{stem}":
             return stem
         if token == "{ENGINE}":
-            return engine_exe()
+            return engine_exe(cfg, stem)
         if token == "{ENGINE_DIR}":
-            exe = engine_exe()
+            exe = engine_exe(cfg, stem)
             return str(Path(exe).parent) if exe else None
         if token == "{VISION}":
-            return vision_exe()
+            return vision_exe(cfg, stem)
         return None
 
     resolved = value
@@ -208,7 +238,7 @@ def apply(cfg: dict, stem: str, rules: dict) -> tuple[dict, list[str]]:
 
     exe = rules.get("exe")
     if isinstance(exe, str) and exe.strip():
-        new = _expand_placeholders(exe, stem)
+        new = _expand_placeholders(exe, stem, cfg)
         if new:
             old = out.get("exe")
             if old != new:
@@ -257,7 +287,7 @@ def apply(cfg: dict, stem: str, rules: dict) -> tuple[dict, list[str]]:
     if isinstance(vision, dict):
         v = out.get("vision")
         if isinstance(v, dict) and isinstance(vision.get("exe"), str) and vision["exe"].strip():
-            new = _expand_placeholders(vision["exe"], stem)
+            new = _expand_placeholders(vision["exe"], stem, cfg)
             if new:
                 old = v.get("exe")
                 if old != new:
@@ -272,8 +302,6 @@ def apply_file(path: Path, *, rules: dict | None = None, dry_run: bool = False) 
     p = Path(path)
     if rules is None:
         rules = load_rules()
-    if rules is None:
-        return []
     if _base_stem(p.stem) not in (rules.get("match") or list(STEMS)):
         return []
     try:
@@ -303,10 +331,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry-run", action="store_true", help="只打印将做的改动，不写盘")
     a = ap.parse_args(argv)
 
-    rules = load_rules()
-    if rules is None:
-        print("规则未启用：编辑 tools/qwen_overlay.py 里的 RULES['enabled']=True；未做任何改动。")
-        return 0
+    try:
+        rules = load_rules()
+    except OverlayError as e:
+        print(f"规则有误: {e}", file=sys.stderr)
+        return 1
     targets = [Path(a.config)] if a.config else configs()
     if not targets:
         print("没有找到 Qwen 配置。")

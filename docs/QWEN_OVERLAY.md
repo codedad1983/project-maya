@@ -7,37 +7,50 @@
 `tools/test_qwen_overlay.py`、本文档）。`.tools/` 只放项目范围以外的工具
 （Python 运行时、下载的安装包等）。
 
-## 1. 先改规则
+## 1. 规则（调用即生效）
 
-打开 `tools/qwen_overlay.py`，在文件顶部的 `RULES` 字典里把 `enabled` 改成 `True`，
-按需填写覆盖项：
+规则直接写在 `tools/qwen_overlay.py` 顶部的 `RULES` 字典里，没有 `enabled` 开关：
+**调用了外挂入口就会生效**（`maya-qwen.py` 做 setup，或执行
+`python tools/qwen_overlay.py apply`）；不调用则完全透明，不需要配置开关。
+按需修改下面的覆盖项即可：
 
 - `match`：受影响的 config stem。默认 `maya-cyber-frost` / `maya-qwen-ud-iq2_xs`，
   带 `-hip` 后缀的会自动匹配同名基础 stem。别加其他家族的名字。
 - `exe`：整体替换引擎路径。默认 `{ENGINE}`，表示**程序化发现**引擎，不在代码里写死路径。
-  发现顺序：`MAYA_QWEN_EXE` 环境变量 → 项目内 `build/` → `PATH`。也可用 `{ROOT}`（项目根）、
+  发现顺序：`MAYA_QWEN_EXE` 环境变量 → 项目内构建目录 → `PATH`。也可用 `{ROOT}`（项目根）、
   `{stem}`（配置名）、`{ENGINE_DIR}`（引擎所在目录）、`{VISION}` 占位符，或直接写字符串覆盖。
   发现不到引擎时该项不生效（保留原配置的 exe），不会写入假路径。
 - `vision.exe`：可选，替换视觉编码器路径，默认 `{VISION}`（发现顺序同上，环境变量为
-  `MAYA_QWEN_VISION_EXE`，回落 `build-vision/bin/`）。删掉这个键就不动它。
+  `MAYA_QWEN_VISION_EXE`，回落 `build-vision/bin/` 或 `build-vision-hip/bin/`）。删掉这个键就不动它。
 - `env`：合并进配置的 env；同名键以规则为准。
 - `args.set`：按 flag 覆盖/追加值，如 `"--kv": "q8_0"`。
 - `args.drop`：删掉这些 flag 及其值，如 `["--ple-io"]`。
 - `args.append`：整段追加，如 `["--my-flag", "value"]`。
 - 顺序固定：`drop` → `set` → `append`。
 
-不想生效时把 `enabled` 改回 `False`，外挂完全透明。
-
 引擎放在任意位置时，启动前设一次环境变量即可，无需改规则代码：
 
 ```
-export MAYA_QWEN_EXE="$HOME/engines/maya-qwen"
-export MAYA_QWEN_VISION_EXE="$HOME/engines/maya-vision"   # 可选
+export MAYA_QWEN_EXE="$HOME/engines/strata"
+export MAYA_QWEN_VISION_EXE="$HOME/engines/strata-vision-hip"   # 可选
 ```
 
 环境变量既可以是可执行文件本身，也可以是它所在的目录。
 
-## 2. 选一种用法
+### AMD（HIP）平台的构建目录
+
+与源项目一致：AMD 后端的引擎放在 `build-hip/`（CUDA 在 `build/`），配置里有
+`"backend": "hip"` 且文件名带 `-hip`；视觉编码器在 `build-vision/bin/`，切过后端时
+源项目会把旧目录挪成 `build-vision-hip/`。外挂按同一组信号判断平台、决定优先查找哪个目录：
+
+1. `MAYA_QWEN_BACKEND=hip|amd|rocm`（或 `cuda|nvidia`）——显式覆盖，最高优先；
+2. 配置里的 `backend` 字段，或配置名以 `-hip` 结尾；
+3. 本机存在 `ROCM_PATH` / `HIP_PATH` 环境变量。
+
+另一后端的目录仍会作为兜底查找，不会改错平台的二进制。判断只影响**发现目录**，
+不调用任何 GPU 工具；显式 `MAYA_QWEN_EXE` / `MAYA_QWEN_VISION_EXE` 始终优先。
+
+## 2. 选一种调用方式（调用即生效）
 
 ### 模式二：wrapper（setup 时自动生成就带覆盖）
 
