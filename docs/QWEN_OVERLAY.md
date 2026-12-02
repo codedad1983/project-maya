@@ -78,12 +78,28 @@ python maya-qwen.py --model qwen-3.8-flash-next ...
 
 它调用原版 `maya.main()`，唯一区别是 `write_config_qwen` 写盘后自动应用规则，
 所以生成的 `maya-cyber-frost.json` 就已经是覆盖后的内容，run 脚本随后基于它启动。
+配套生成的 `run-maya-cyber-frost.sh`（`.bat`）会被自动改指 `maya-qwen.py`，
+所以从 run 脚本启动也带着启动保护（见下一节）。这一步改的是生成物，不是原始代码。
 
-注意：`maya.py` 启动 server 用的是读回配置，从 `python maya.py` 直接启动已装好的模型时
-外挂不介入——配置在 setup 时已经改好了，不需要再改。**只有重新 setup 才需要走 wrapper。**
+### 为什么启动也要走 wrapper
 
-如果希望连 run 脚本也走 wrapper：setup 后把 `run-maya-cyber-frost.sh`（`.bat`）里
-指向 `maya.py` 的那行换成 `maya-qwen.py`。这一步是你改生成物，不是改原始代码。
+v1.1.16 把项目从 Strata 改名为 Maya，`maya.py` 用
+`OLD_NAMES = {"strata": "maya", "strata-vision": "maya-vision", ...}` 做迁移，而**每次启动**
+`server_command()` 都跑一遍：
+
+1. `rename_programs()` 把 `build[-hip]/strata(.exe)` 物理改名成 `maya(.exe)`；
+2. `fix_config_names()` 把配置里的 strata 路径改成 maya 路径（旁边有 `maya(.exe)` 时）；
+3. 然后写回 json —— 外挂刚写好的 `exe` 就这样被覆盖回去。
+
+本外挂的引擎名正是 `strata`，与这张迁移表撞名。`maya-qwen.py` 把这两个函数替换成空实现
+（`noop_rename_programs` / `noop_fix_config_names`）停掉迁移：不挪二进制、不改配置，
+原版看到"配置没被改过"也就不再写盘。`fix_config_names` 返回 `False` 正是这个意思。
+
+因此：
+- 从 `maya-qwen.py`（或改指它的 run 脚本）启动 → 迁移已停掉，`exe` 稳定保持 strata；
+- 从 `maya.py` 启动 → 没有任何包装层，`exe` 会被改回 `maya(.exe)`；
+- 需要恢复迁移时，`maya-qwen.py` 里留了 `_original_rename_programs` /
+  `_original_fix_config_names` 可以拿回原版实现。
 
 ### 模式三：手动后处理（对已有配置改）
 
@@ -111,6 +127,9 @@ python -m unittest tools.test_setup_qwen tools.test_maya_quants
 
 - 无 GPU / 无 nvcc，本机不验证推理正确性；发现不到规定的可执行文件名时配置保持原样、
   setup 继续，问题要到启动引擎时才暴露；找到路径后也不验证它能否真正启动。
-- `maya-qwen.py` 的包装函数由 `tools/qwen_overlay.py` 外的 `_make_wrapper` 生成，
-  用 `*args, **kwargs` 透传；上游改 `write_config_qwen` 签名时通常无需改。
+- 改名迁移是在 `maya-qwen.py` 里**全局停掉**的（不区分模型家族）：走这个入口时，
+  v1.1.16 之前装的其他家族老配置不会自动从 strata 改名迁移过来。本项目按你的要求
+  不需要这层老版本兼容。
+- `maya-qwen.py` 的 `_make_config_wrapper` 用 `*args, **kwargs` 透传；
+  上游改 `write_config_qwen` 签名时通常无需改。
 - 上游若改了 Qwen 配置的文件名，`qwen_overlay.STEMS` 与 `RULES["match"]` 要同步；有测试覆盖会暴露。

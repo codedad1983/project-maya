@@ -446,25 +446,115 @@ class RulesAndFiles(unittest.TestCase):
         self.assertEqual(json.loads(cfg.read_text())["exe"], "D:/my/maya-qwen.exe")
 
 
+class MigrationDisabled(unittest.TestCase):
+    """maya.py v1.1.16 的 Strata→Maya 改名迁移会在每次启动覆盖 exe：wrapper 把两个函数换成空实现。"""
+
+    def setUp(self):
+        self.m = load_wrapper()
+        self.maya = self.m.maya
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        self.build = self.d / "build"
+        self.build.mkdir()
+
+    def test_all_three_are_installed_once(self):
+        for name in ("write_config_qwen", "rename_programs", "fix_config_names"):
+            with self.subTest(name=name):
+                self.assertTrue(getattr(self.maya, name)._qwen_overlay_wrapper)
+        again = load_wrapper()                       # 重复导入不叠加
+        self.assertIs(self.maya.rename_programs, again.maya.rename_programs)
+        self.assertIs(self.maya.fix_config_names, again.maya.fix_config_names)
+        self.assertIs(self.maya.write_config_qwen, again.maya.write_config_qwen)
+
+    def test_noops_are_the_originals_kept_for_reference(self):
+        self.assertIs(self.maya.rename_programs, self.m.noop_rename_programs)
+        self.assertIs(self.maya.fix_config_names, self.m.noop_fix_config_names)
+        self.assertEqual(self.m._original_rename_programs.__name__, "rename_programs")
+        self.assertEqual(self.m._original_fix_config_names.__name__, "fix_config_names")
+
+    def test_rename_programs_noop_moves_nothing(self):
+        engine = self.build / "strata.exe"
+        engine.write_text("binary", encoding="utf-8")
+        (self.build / "strata-ds4.exe").write_text("binary", encoding="utf-8")
+        with patch.object(self.maya, "ROOT", self.d), \
+                patch.object(self.maya, "VBUILD", self.d / "build-vision"):
+            self.assertIsNone(self.maya.rename_programs())
+        self.assertTrue(engine.is_file())                        # 没被改名
+        self.assertTrue((self.build / "strata-ds4.exe").is_file())
+        self.assertFalse((self.build / "maya.exe").exists())     # 也没生成 maya.exe
+
+    def test_fix_config_names_noop_keeps_the_strata_path(self):
+        engine = self.build / "strata.exe"
+        engine.write_text("binary", encoding="utf-8")
+        (self.build / "maya.exe").write_text("binary", encoding="utf-8")   # 原版会命中这一对
+        cfg = {"exe": str(engine), "vision": {"exe": str(engine)}, "args": []}
+        with patch.object(self.maya, "ROOT", self.d):
+            self.assertFalse(self.maya.fix_config_names(cfg))    # False：原版因而不写盘
+        self.assertEqual(cfg["exe"], str(engine))
+        self.assertEqual(cfg["vision"]["exe"], str(engine))
+
+    def test_original_would_have_renamed_it(self):
+        # 空实现确实在起作用：原版同样条件下会把 strata.exe 改成 maya.exe
+        engine = self.build / "strata.exe"
+        engine.write_text("binary", encoding="utf-8")
+        (self.build / "maya.exe").write_text("binary", encoding="utf-8")
+        cfg = {"exe": str(engine), "args": []}
+        with patch.object(self.maya, "ROOT", self.d):
+            self.assertTrue(self.m._original_fix_config_names(cfg))
+        self.assertEqual(cfg["exe"], str(self.build / "maya.exe"))
+
+
+class RunScriptRepoint(unittest.TestCase):
+    """run 脚本改指 maya-qwen.py：否则从脚本启动时没有任何包装层，改名迁移照样覆盖 exe。"""
+
+    def setUp(self):
+        self.m = load_wrapper()
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+
+    def test_switches_the_script_to_the_wrapper(self):
+        script = self.d / "run-maya-cyber-frost.bat"
+        script.write_text(f'@echo off\r\ncd /d "{self.d}"\r\n"C:/py.exe" "{self.d / "maya.py"}" '
+                          f'--config x.json\r\n', encoding="utf-8")
+        with patch.object(self.m, "ROOT", self.d):
+            note = self.m.repoint_run_script(self.d / "maya-cyber-frost.json")
+        self.assertIn("maya-qwen.py", script.read_text(encoding="utf-8"))
+        self.assertIn("maya-qwen.py", note)
+
+    def test_is_idempotent(self):
+        script = self.d / "run-maya-cyber-frost.bat"
+        script.write_text(f'"C:/py.exe" "{self.d / "maya-qwen.py"}" --config x.json\r\n', encoding="utf-8")
+        with patch.object(self.m, "ROOT", self.d):
+            note = self.m.repoint_run_script(self.d / "maya-cyber-frost.json")
+        self.assertIn("已经通过", note)
+
+    def test_the_sh_script_too(self):
+        script = self.d / "run-maya-cyber-frost.sh"
+        script.write_text("#!/bin/sh\nexec \"python\" \"" + str(self.d / "maya.py") + '\" --config x.json\n',
+                          encoding="utf-8")
+        with patch.object(self.m, "ROOT", self.d):
+            self.m.repoint_run_script(self.d / "maya-cyber-frost.json")
+        self.assertIn("maya-qwen.py", script.read_text(encoding="utf-8"))
+
+    def test_without_a_script(self):
+        with patch.object(self.m, "ROOT", self.d):
+            self.assertIsNone(self.m.repoint_run_script(self.d / "maya-cyber-frost.json"))
+
+    def test_setup_wrapper_applies_rules_and_repoints_the_script(self):
+        cfg_path = self.d / "maya-cyber-frost.json"
+        cfg_path.write_text(json.dumps(cfg_sample()), encoding="utf-8")
+        script = self.d / "run-maya-cyber-frost.bat"
+        script.write_text(f'"C:/py.exe" "{self.d / "maya.py"}" --config x.json\r\n', encoding="utf-8")
+        self.assertEqual(self.m._original_write_config_qwen.__name__, "write_config_qwen")
+        with patch.object(self.m.O, "apply_file", return_value=["exe: replaced"]) as applied, \
+                patch.object(self.m, "ROOT", self.d), \
+                patch.object(self.m, "_original_write_config_qwen", return_value=cfg_path):
+            self.assertEqual(self.m._installed_write_config_qwen("a"), cfg_path)
+        applied.assert_called_once_with(cfg_path)
+        self.assertIn("maya-qwen.py", script.read_text(encoding="utf-8"))
+
+
 class Wrapper(unittest.TestCase):
-    def test_wrapper_wraps_and_applies_after_write(self):
-        m = load_wrapper()
-        self.assertIs(m.maya.write_config_qwen, m._installed_write_config_qwen)
-        original_name = m._original_write_config_qwen.__name__
-        self.assertEqual(original_name, "write_config_qwen")
-
-        d = Path(tempfile.mkdtemp())
-        try:
-            cfg_path = d / "maya-cyber-frost.json"
-            cfg_path.write_text(json.dumps(cfg_sample()), encoding="utf-8")
-            with patch.object(m.O, "apply_file", return_value=["exe: replaced"]) as applied, \
-                    patch.object(m, "_original_write_config_qwen", return_value=cfg_path):
-                got = m._installed_write_config_qwen("a")
-            self.assertEqual(got, cfg_path)
-            applied.assert_called_once_with(cfg_path)
-        finally:
-            shutil.rmtree(d, ignore_errors=True)
-
     def test_wrapper_overlay_error_does_not_break_setup(self):
         m = load_wrapper()
         cfg_path = Path("x.json")
