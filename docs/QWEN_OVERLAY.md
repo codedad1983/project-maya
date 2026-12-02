@@ -1,0 +1,86 @@
+# Qwen 配置外挂使用说明
+
+两个入口共用 `tools/qwen_overlay.py` 里内嵌的 `RULES` 字典，没有单独的规则文件。
+**原始代码零改动**：`maya.py`、`serve/`、`tools/` 已有文件一行未改。
+
+外挂属于本项目，文件放在项目内（`maya-qwen.py`、`tools/qwen_overlay.py`、
+`tools/test_qwen_overlay.py`、本文档）。`.tools/` 只放项目范围以外的工具
+（Python 运行时、下载的安装包等）。
+
+## 1. 先改规则
+
+打开 `tools/qwen_overlay.py`，在文件顶部的 `RULES` 字典里把 `enabled` 改成 `True`，
+按需填写覆盖项：
+
+- `match`：受影响的 config stem。默认 `maya-cyber-frost` / `maya-qwen-ud-iq2_xs`，
+  带 `-hip` 后缀的会自动匹配同名基础 stem。别加其他家族的名字。
+- `exe`：整体替换引擎路径。默认 `{ENGINE}`，表示**程序化发现**引擎，不在代码里写死路径。
+  发现顺序：`MAYA_QWEN_EXE` 环境变量 → 项目内 `build/` → `PATH`。也可用 `{ROOT}`（项目根）、
+  `{stem}`（配置名）、`{ENGINE_DIR}`（引擎所在目录）、`{VISION}` 占位符，或直接写字符串覆盖。
+  发现不到引擎时该项不生效（保留原配置的 exe），不会写入假路径。
+- `vision.exe`：可选，替换视觉编码器路径，默认 `{VISION}`（发现顺序同上，环境变量为
+  `MAYA_QWEN_VISION_EXE`，回落 `build-vision/bin/`）。删掉这个键就不动它。
+- `env`：合并进配置的 env；同名键以规则为准。
+- `args.set`：按 flag 覆盖/追加值，如 `"--kv": "q8_0"`。
+- `args.drop`：删掉这些 flag 及其值，如 `["--ple-io"]`。
+- `args.append`：整段追加，如 `["--my-flag", "value"]`。
+- 顺序固定：`drop` → `set` → `append`。
+
+不想生效时把 `enabled` 改回 `False`，外挂完全透明。
+
+引擎放在任意位置时，启动前设一次环境变量即可，无需改规则代码：
+
+```
+export MAYA_QWEN_EXE="$HOME/engines/maya-qwen"
+export MAYA_QWEN_VISION_EXE="$HOME/engines/maya-vision"   # 可选
+```
+
+环境变量既可以是可执行文件本身，也可以是它所在的目录。
+
+## 2. 选一种用法
+
+### 模式二：wrapper（setup 时自动生成就带覆盖）
+
+用 `maya-qwen.py` 代替 `maya.py` 做安装：
+
+```
+python maya-qwen.py --model qwen-3.8-flash-next ...
+```
+
+它调用原版 `maya.main()`，唯一区别是 `write_config_qwen` 写盘后自动应用规则，
+所以生成的 `maya-cyber-frost.json` 就已经是覆盖后的内容，run 脚本随后基于它启动。
+
+注意：`maya.py` 启动 server 用的是读回配置，从 `python maya.py` 直接启动已装好的模型时
+外挂不介入——配置在 setup 时已经改好了，不需要再改。**只有重新 setup 才需要走 wrapper。**
+
+如果希望连 run 脚本也走 wrapper：setup 后把 `run-maya-cyber-frost.sh`（`.bat`）里
+指向 `maya.py` 的那行换成 `maya-qwen.py`。这一步是你改生成物，不是改原始代码。
+
+### 模式三：手动后处理（对已有配置改）
+
+```
+python tools/qwen_overlay.py apply --dry-run     # 预览，不写盘
+python tools/qwen_overlay.py apply               # 实际写入
+python tools/qwen_overlay.py apply --config maya-cyber-frost-hip.json
+```
+
+只扫描项目根下的 Qwen 配置，其他家族不碰。每次 setup 后跑一次即可。
+
+## 3. 验证
+
+在项目根目录、任意装有项目依赖的 Python 3 环境下执行：
+
+```
+python -m unittest tools.test_qwen_overlay -v
+python -m unittest tools.test_setup_qwen tools.test_maya_quants
+```
+
+测试需要项目的 Python 依赖（`numpy`、`jinja2`、`regex`、`pyyaml`、`tqdm`、`psutil`、
+`jsonschema`），与项目 CI 的要求一致；外挂本身只用标准库。
+
+## 4. 已知边界
+
+- 无 GPU / 无 nvcc，本机不验证推理正确性；exe 路径写错时 setup 仍成功，启动引擎才报错。
+- `maya-qwen.py` 的包装函数由 `tools/qwen_overlay.py` 外的 `_make_wrapper` 生成，
+  用 `*args, **kwargs` 透传；上游改 `write_config_qwen` 签名时通常无需改。
+- 上游若改了 Qwen 配置的文件名，`qwen_overlay.STEMS` 与 `RULES["match"]` 要同步；有测试覆盖会暴露。

@@ -1,0 +1,285 @@
+"""tools/test_qwen_overlay.py - tools/qwen_overlay.py 与 maya-qwen.py 的测试。
+
+外挂是新增文件，不改 maya.py / serve/ / tools/ 已有代码。这里验证：规则内嵌在
+qwen_overlay.py 的 RULES 里（无需单独 json）、只在 Qwen 的两个 config 上生效、
+exe/args/env/vision 的覆盖语义、幂等、坏规则不破坏配置、CLI 的 dry-run、
+以及 wrapper 确实在 write_config_qwen 写盘后应用了规则。
+
+    python -m unittest tools.test_qwen_overlay -v
+"""
+import importlib.util
+import json
+import shutil
+import sys
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
+import qwen_overlay as O  # noqa: E402
+
+
+_WRAPPER_CACHE = {}
+
+
+def load_wrapper():
+    """maya-qwen.py 文件名带连字符，按路径加载成模块；全测试共享一份，避免重复包裹。"""
+    if "m" not in _WRAPPER_CACHE:
+        spec = importlib.util.spec_from_file_location("maya_qwen_under_test", ROOT / "maya-qwen.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        _WRAPPER_CACHE["m"] = m
+    return _WRAPPER_CACHE["m"]
+
+
+RULES = {"enabled": True,
+         "match": ["maya-cyber-frost", "maya-qwen-ud-iq2_xs"],
+         "exe": "D:/my/maya-qwen.exe",
+         "env": {"MY_TOKEN": "secret"},
+         "args": {"set": {"--kv": "q8_0", "--spec": "8"},
+                  "drop": ["--ple-io", "--vision"],
+                  "append": ["--my-flag", "v"]},
+         "vision": {"exe": "D:/my/vision.exe"}}
+
+
+def cfg_sample():
+    return {"exe": str(ROOT / "build" / "maya"),
+            "args": ["--pack", "/m", "--native", "/m/x.gguf", "--kv", "int8",
+                     "--ple-io", "mmap", "--max-context", "65536", "--vision"],
+            "env": {"MAYA_THREADS": "8"},
+            "vision": {"exe": str(ROOT / "build-vision" / "bin" / "maya-vision")}}
+
+
+class Apply(unittest.TestCase):
+    def test_replaces_exe_env_vision_and_all_three_arg_ops(self):
+        new, changes = O.apply(cfg_sample(), "maya-cyber-frost", RULES)
+        self.assertEqual(new["exe"], "D:/my/maya-qwen.exe")
+        self.assertEqual(new["vision"]["exe"], "D:/my/vision.exe")
+        self.assertEqual(new["env"], {"MAYA_THREADS": "8", "MY_TOKEN": "secret"})
+        self.assertEqual(new["args"], ["--pack", "/m", "--native", "/m/x.gguf", "--kv", "q8_0",
+                                       "--max-context", "65536", "--spec", "8", "--my-flag", "v"])
+        self.assertEqual(len(changes), 4)
+
+    def test_hip_suffix_matches_the_same_base_stem(self):
+        new, changes = O.apply(cfg_sample(), "maya-cyber-frost-hip", RULES)
+        self.assertTrue(changes)
+        self.assertEqual(new["exe"], "D:/my/maya-qwen.exe")
+
+    def test_other_families_are_untouched(self):
+        for stem in ("maya-ds4", "maya-hy4-flash", "maya-inkling-2-mini", "maya-cyber-frost-extra"):
+            with self.subTest(stem=stem):
+                cfg = cfg_sample()
+                new, changes = O.apply(cfg, stem, RULES)
+                self.assertEqual(changes, [])
+                self.assertEqual(new, cfg)
+
+    def test_set_adds_missing_flag_pair(self):
+        cfg = {"args": ["--pack", "/m"]}
+        new, _ = O.apply(cfg, "maya-cyber-frost", {"enabled": True, "args": {"set": {"--kv": "q8_0"}}})
+        self.assertEqual(new["args"], ["--pack", "/m", "--kv", "q8_0"])
+
+    def test_drop_removes_boolean_flag_token_only(self):
+        cfg = {"args": ["--pack", "/m", "--vision", "--kv", "int8"]}
+        new, _ = O.apply(cfg, "maya-cyber-frost", {"enabled": True, "args": {"drop": ["--vision"]}})
+        self.assertEqual(new["args"], ["--pack", "/m", "--kv", "int8"])
+
+    def test_drop_removes_flag_with_its_value(self):
+        cfg = {"args": ["--pack", "/m", "--ple-io", "mmap", "--kv", "int8"]}
+        new, _ = O.apply(cfg, "maya-cyber-frost", {"enabled": True, "args": {"drop": ["--ple-io"]}})
+        self.assertEqual(new["args"], ["--pack", "/m", "--kv", "int8"])
+
+    def test_order_is_drop_then_set_then_append(self):
+        rules = {"enabled": True, "args": {"drop": ["--kv"], "set": {"--kv": "new"}, "append": ["--tail"]}}
+        new, _ = O.apply({"args": ["--kv", "old", "--pack", "/m"]}, "maya-cyber-frost", rules)
+        self.assertEqual(new["args"], ["--pack", "/m", "--kv", "new", "--tail"])
+
+    def test_placeholders(self):
+        rules = {"enabled": True, "exe": "{ROOT}/engines/{stem}.exe"}
+        new, _ = O.apply({"exe": "old"}, "maya-cyber-frost-hip", rules)
+        self.assertEqual(new["exe"], str(ROOT / "engines" / "maya-cyber-frost-hip.exe"))
+
+    def test_apply_does_not_mutate_input(self):
+        cfg = cfg_sample()
+        O.apply(cfg, "maya-cyber-frost", RULES)
+        self.assertEqual(cfg, cfg_sample())
+
+    def test_idempotent(self):
+        first, _ = O.apply(cfg_sample(), "maya-cyber-frost", RULES)
+        second, changes = O.apply(first, "maya-cyber-frost", RULES)
+        self.assertEqual(second, first)
+        self.assertEqual(changes, [])
+
+    def test_change_log_shows_old_and_new_env_value(self):
+        _, changes = O.apply({"args": [], "env": {"K": "old"}}, "maya-cyber-frost",
+                             {"enabled": True, "env": {"K": "new"}})
+        self.assertIn("env.K: 'old' -> 'new'", changes)
+
+    def test_bool_values_become_on_off(self):
+        rules = {"enabled": True, "args": {"set": {"--flag": True}}, "env": {"B": False}}
+        new, _ = O.apply({"args": [], "env": {}}, "maya-cyber-frost", rules)
+        self.assertEqual(new["args"], ["--flag", "on"])
+        self.assertEqual(new["env"], {"B": "off"})
+
+
+class EngineDiscovery(unittest.TestCase):
+    """引擎目录程序化发现：环境变量 → 项目 build → PATH；不写死绝对路径。"""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.env_keys = (O.ENGINE_ENV, O.VISION_ENV, "PATH")
+        self.saved = {k: os.environ.get(k) for k in self.env_keys}
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_explicit_env_exe_wins(self):
+        exe = self.d / "maya-qwen.exe"
+        exe.touch()
+        with patch.dict(os.environ, {O.ENGINE_ENV: str(exe), O.VISION_ENV: ""}):
+            self.assertEqual(O.engine_exe(), str(exe))
+
+    def test_env_may_point_to_directory(self):
+        exe = self.d / O.ENGINE_NAMES[-1]
+        exe.touch()
+        with patch.dict(os.environ, {O.ENGINE_ENV: str(self.d)}):
+            self.assertEqual(O.engine_exe(), str(exe))
+
+    def test_project_build_is_discovered_without_env(self):
+        fake_root = self.d / "proj"
+        exe = fake_root / "build" / O.ENGINE_NAMES[-1]
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        with patch.object(O, "ROOT", fake_root), \
+                patch.dict(os.environ, {O.ENGINE_ENV: "", "PATH": ""}):
+            self.assertEqual(O.engine_exe(), str(exe))
+
+    def test_path_is_last_resort(self):
+        # shutil.which 在 Windows 依赖 PATHEXT，故用带 .exe 的名字
+        exe = self.d / O.ENGINE_NAMES[0]
+        exe.touch()
+        with patch.dict(os.environ, {O.ENGINE_ENV: "", "PATH": str(self.d)}), \
+                patch.object(O, "ROOT", self.d / "no-such-root"):
+            self.assertEqual(O.engine_exe(), str(exe.resolve()))
+
+    def test_unresolved_placeholder_leaves_config_untouched(self):
+        with patch.dict(os.environ, {O.ENGINE_ENV: "", "PATH": ""}), \
+                patch.object(O, "ROOT", self.d / "no-such-root"):
+            self.assertIsNone(O.engine_exe())
+            cfg = cfg_sample()
+            new, changes = O.apply(cfg, "maya-cyber-frost", {"enabled": True, "exe": "{ENGINE}"})
+            self.assertEqual(new, cfg)
+            self.assertEqual(changes, [])
+
+    def test_engine_placeholder_uses_discovered_exe(self):
+        exe = self.d / O.ENGINE_NAMES[-1]
+        exe.touch()
+        with patch.dict(os.environ, {O.ENGINE_ENV: str(exe)}):
+            new, changes = O.apply({"exe": "old"}, "maya-cyber-frost", {"enabled": True, "exe": "{ENGINE}"})
+        self.assertEqual(new["exe"], str(exe))
+        self.assertEqual(len(changes), 1)
+
+
+class RulesAndFiles(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def test_rules_are_embedded_no_json_file(self):
+        self.assertIsInstance(O.RULES, dict)
+        self.assertFalse((ROOT / "tools" / "qwen-overlay.json").exists())
+
+    def test_disabled_rules_return_none(self):
+        with patch.object(O, "RULES", {"enabled": False}):
+            self.assertIsNone(O.load_rules())
+        with patch.object(O, "RULES", {}):
+            self.assertIsNone(O.load_rules())
+
+    def test_bad_match_raises_overlay_error(self):
+        with patch.object(O, "RULES", {"enabled": True, "match": "maya-cyber-frost"}):
+            with self.assertRaises(O.OverlayError):
+                O.load_rules()
+
+    def test_apply_file_writes_only_matching_config(self):
+        with patch.object(O, "RULES", RULES):
+            cfg = self.d / "maya-cyber-frost.json"
+            cfg.write_text(json.dumps(cfg_sample()), encoding="utf-8")
+            other = self.d / "maya-ds4.json"
+            other.write_text(json.dumps(cfg_sample()), encoding="utf-8")
+
+            self.assertTrue(O.apply_file(cfg))
+            self.assertEqual(json.loads(cfg.read_text())["exe"], "D:/my/maya-qwen.exe")
+            self.assertEqual(O.apply_file(other), [])
+            self.assertEqual(json.loads(other.read_text())["exe"], cfg_sample()["exe"])
+
+    def test_dry_run_does_not_write(self):
+        with patch.object(O, "RULES", RULES):
+            cfg = self.d / "maya-cyber-frost.json"
+            cfg.write_text(json.dumps(cfg_sample()), encoding="utf-8")
+            changes = O.apply_file(cfg, dry_run=True)
+            self.assertTrue(changes)
+            self.assertEqual(json.loads(cfg.read_text()), cfg_sample())
+
+    def test_broken_json_is_left_untouched(self):
+        with patch.object(O, "RULES", RULES):
+            cfg = self.d / "maya-cyber-frost.json"
+            cfg.write_text("{not json", encoding="utf-8")
+            self.assertEqual(O.apply_file(cfg), [])
+            self.assertEqual(cfg.read_text(), "{not json")
+
+    def test_configs_only_lists_qwen_stems(self):
+        for name in ("maya-cyber-frost.json", "maya-cyber-frost-hip.json",
+                     "maya-qwen-ud-iq2_xs.json", "maya-ds4.json"):
+            (self.d / name).write_text("{}", encoding="utf-8")
+        got = {p.name for p in O.configs(self.d)}
+        self.assertEqual(got, {"maya-cyber-frost.json", "maya-cyber-frost-hip.json",
+                               "maya-qwen-ud-iq2_xs.json"})
+
+    def test_cli_apply_and_dry_run(self):
+        with patch.object(O, "RULES", RULES):
+            cfg = self.d / "maya-cyber-frost.json"
+            cfg.write_text(json.dumps(cfg_sample()), encoding="utf-8")
+            self.assertEqual(O.main(["apply", "--config", str(cfg), "--dry-run"]), 0)
+            self.assertEqual(json.loads(cfg.read_text()), cfg_sample())
+            self.assertEqual(O.main(["apply", "--config", str(cfg)]), 0)
+        self.assertEqual(json.loads(cfg.read_text())["exe"], "D:/my/maya-qwen.exe")
+
+
+class Wrapper(unittest.TestCase):
+    def test_wrapper_wraps_and_applies_after_write(self):
+        m = load_wrapper()
+        self.assertIs(m.maya.write_config_qwen, m._installed_write_config_qwen)
+        original_name = m._original_write_config_qwen.__name__
+        self.assertEqual(original_name, "write_config_qwen")
+
+        d = Path(tempfile.mkdtemp())
+        try:
+            cfg_path = d / "maya-cyber-frost.json"
+            cfg_path.write_text(json.dumps(cfg_sample()), encoding="utf-8")
+            with patch.object(m.O, "apply_file", return_value=["exe: replaced"]) as applied, \
+                    patch.object(m, "_original_write_config_qwen", return_value=cfg_path):
+                got = m._installed_write_config_qwen("a")
+            self.assertEqual(got, cfg_path)
+            applied.assert_called_once_with(cfg_path)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_wrapper_overlay_failure_does_not_break_setup(self):
+        m = load_wrapper()
+        cfg_path = Path("maya-cyber-frost.json")
+        with patch.object(m.O, "apply_file", side_effect=RuntimeError("rules broke")), \
+                patch.object(m, "_original_write_config_qwen", return_value=cfg_path):
+            self.assertEqual(m._installed_write_config_qwen(), cfg_path)
+
+
+if __name__ == "__main__":
+    unittest.main()
