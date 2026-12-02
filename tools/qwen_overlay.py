@@ -105,10 +105,15 @@ def build_dirs(cfg: dict | None = None, stem: str | None = None) -> tuple[Path, 
 
 
 def vision_dirs(cfg: dict | None = None, stem: str | None = None) -> tuple[Path, ...]:
-    """视觉编码器的构建目录：HIP 先 build-vision-hip/bin，再 build-vision/bin。"""
+    """视觉编码器的目录：先 build-vision[-hip]/bin，再引擎自己的 build_dirs。
+
+    有些构建把 strata-vision-hip 和 strata 放在同一个构建目录里，所以引擎目录也必须查。
+    """
     if is_hip(cfg, stem):
-        return ROOT / "build-vision-hip" / "bin", ROOT / "build-vision" / "bin"
-    return ROOT / "build-vision" / "bin", ROOT / "build-vision-hip" / "bin"
+        primary = (ROOT / "build-vision-hip" / "bin", ROOT / "build-vision" / "bin")
+    else:
+        primary = (ROOT / "build-vision" / "bin", ROOT / "build-vision-hip" / "bin")
+    return primary + build_dirs(cfg, stem)
 
 
 def _find_executable(env: str, names: tuple[str, ...], *, fallback_dirs: tuple[Path, ...] = ()) -> str | None:

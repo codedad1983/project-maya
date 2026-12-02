@@ -229,6 +229,16 @@ class PlatformDirs(unittest.TestCase):
         with patch.object(O, "ROOT", self.d), patch.dict(os.environ, {"PATH": ""}):
             self.assertEqual(O.vision_exe({"backend": "hip"}), str(exe))
 
+    def test_vision_falls_back_to_hip_engine_build_dir(self):
+        exe = self._touch(Path("build-hip") / O.VISION_NAMES[-1])
+        with patch.object(O, "ROOT", self.d), patch.dict(os.environ, {"PATH": ""}):
+            self.assertEqual(O.vision_exe({"backend": "hip"}), str(exe))
+
+    def test_vision_falls_back_to_cuda_engine_build_dir(self):
+        exe = self._touch(Path("build") / O.VISION_NAMES[-1])
+        with patch.object(O, "ROOT", self.d), patch.dict(os.environ, {"PATH": ""}):
+            self.assertEqual(O.vision_exe({}), str(exe))
+
     def test_apply_uses_config_backend_for_placeholders(self):
         self._touch(Path("build-hip") / O.ENGINE_NAMES[-1])
         with patch.object(O, "ROOT", self.d), patch.dict(os.environ, {"PATH": ""}):

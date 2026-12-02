@@ -20,8 +20,9 @@
   发现顺序：`MAYA_QWEN_EXE` 环境变量 → 项目内构建目录 → `PATH`。也可用 `{ROOT}`（项目根）、
   `{stem}`（配置名）、`{ENGINE_DIR}`（引擎所在目录）、`{VISION}` 占位符，或直接写字符串覆盖。
   发现不到引擎时该项不生效（保留原配置的 exe），不会写入假路径。
-- `vision.exe`：可选，替换视觉编码器路径，默认 `{VISION}`（发现顺序同上，环境变量为
-  `MAYA_QWEN_VISION_EXE`，回落 `build-vision/bin/` 或 `build-vision-hip/bin/`）。删掉这个键就不动它。
+- `vision.exe`：可选，替换视觉编码器路径，默认 `{VISION}`（环境变量 `MAYA_QWEN_VISION_EXE`
+  最高优先，其后依次找 `build-vision[-hip]/bin/` 和引擎的构建目录 `build[-hip]/`——
+  有些构建把视觉编码器和引擎放在同一个目录）。删掉这个键就不动它。
 - `env`：合并进配置的 env；当前为空，不往配置里塞示例变量。
 - `args.canonical`：权威 flag 清单，按 Strata 生成的 `strata-swift-iq3_s.json`
   对齐（`setup.py` 调用 `strata_control/setup_config.py`）。只作用于 `args`，不碰其他字段：
@@ -56,6 +57,7 @@ export MAYA_QWEN_VISION_EXE="$HOME/engines/strata-vision-hip"   # 可选
 2. 配置里的 `backend` 字段，或配置名以 `-hip` 结尾；
 3. 本机存在 `ROCM_PATH` / `HIP_PATH` 环境变量。
 
+视觉编码器除了 `build-vision[-hip]/bin/`，也会在引擎的 `build[-hip]/` 里找一次。
 另一后端的目录仍会作为兜底查找，不会改错平台的二进制。判断只影响**发现目录**，
 不调用任何 GPU 工具；显式 `MAYA_QWEN_EXE` / `MAYA_QWEN_VISION_EXE` 始终优先。
 
