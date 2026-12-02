@@ -1,6 +1,9 @@
 """qwen_overlay - Qwen config 的外挂覆盖层（原始代码零改动）。
 
 规则直接写在下方 RULES 字典里，不再依赖单独的 json 文件。
+args 的 flag 集合与拼装顺序取自 Strata 生成的 strata-swift-iq3_s.json（setup.py 调用
+strata_control/setup_config.py）：与 project-maya 重叠的 flag 保留原值（路径、上下文、
+KV 等一律不动），缺少的按 setup 默认值补齐，多余的删除。只改 args，不碰其他字段。
 
 两个入口共用这一套规则：
 
@@ -33,15 +36,32 @@ STEMS = ("maya-cyber-frost", "maya-qwen-ud-iq2_xs")
 # 占位符：{ROOT}=项目根，{stem}=配置名（含 -hip 后缀），{ENGINE}=程序化发现的引擎可执行文件，
 # {ENGINE_DIR}=其所在目录，{VISION}=程序化发现的视觉编码器可执行文件。
 # 以下默认就用占位符，不在代码里写死任何本机绝对路径。
+# args 对齐 Strata setup.py 生成的 strata-swift-iq3_s.json：
+#   canonical 是权威 flag 清单（顺序也按它）。重叠的 flag 保留 project-maya 写的值，
+#   缺失的用 default/bool 补，清单外的（含重复项）一律删掉。不带 default 的 flag
+#   缺失时不补，避免凭空造路径。
 RULES: dict = {
     "match": list(STEMS),
     "exe": "{ENGINE}",
     "vision": {"exe": "{VISION}"},
-    "env": {"MY_ENGINE_TOKEN": "replace-me"},
+    "env": {},
     "args": {
-        "set": {"--kv": "q8_0", "--spec": "8"},
-        "drop": ["--ple-io"],
-        "append": ["--my-flag", "value"],
+        "canonical": [
+            {"flag": "--pack"},
+            {"flag": "--native"},
+            {"flag": "--ple-gguf"},
+            {"flag": "--expert-profile"},
+            {"flag": "--expert-cache", "default": "auto"},
+            {"flag": "--prefill", "default": "auto"},
+            {"flag": "--spec", "default": "4"},
+            {"flag": "--spec-min-p", "default": "0.5"},
+            {"flag": "--mtp"},
+            {"flag": "--max-context"},
+            {"flag": "--kv", "default": "int8"},
+            {"flag": "--resident-experts", "bool": True},
+            {"flag": "--vision", "bool": True},
+            {"flag": "--vram-reserve-mib", "default": "700"},
+        ],
     },
 }
 # -----------------------------------------------------------------------------
@@ -158,42 +178,62 @@ def _is_flag(token: str) -> bool:
     return token.startswith("-")
 
 
-def _value_of(args: list[str], flag: str) -> tuple[int | None, str | None]:
-    """在 args 里找 flag，返回 (下标, 值)。布尔 flag（后面没有值，或后面又是 flag）值为 None。"""
-    for i, a in enumerate(args):
-        if a != flag:
-            continue
-        if i + 1 >= len(args) or _is_flag(args[i + 1]):
-            return i, None
-        return i, args[i + 1]
-    return None, None
+def _canonical(args: list[str], spec) -> list[str]:
+    """把 args 收敛到 spec 的 flag 集合：重叠保留原值，缺失按默认值补，多余（含重复）删除。
 
-
-def _drop(args: list[str], flags) -> list[str]:
-    out = list(args)
-    for flag in flags:
-        while True:
-            i, value = _value_of(out, str(flag))
-            if i is None:
-                break
-            if value is None:                      # 布尔 flag：只删 token
-                del out[i:i + 1]
-            else:                                  # 带值的 flag：删 token 和值
-                del out[i:i + 2]
-    return out
-
-
-def _set(args: list[str], pairs: dict) -> list[str]:
-    out = list(args)
-    for flag, value in pairs.items():
-        v = _stringify(value)
-        i, old = _value_of(out, flag)
-        if i is None:
-            out.extend((flag, v))
-        elif old is None:                      # 原来的布尔 flag：补一个值
-            out.insert(i + 1, v)
+    spec 每项是一个 dict：{"flag": "--x"}（保留原值，缺失不补）、
+    {"flag": "--x", "default": "v"}（缺失时补 --x v）、
+    {"flag": "--x", "bool": True}（布尔 flag，缺失时补裸 flag，原值后的杂项删掉）。
+    最终顺序严格按 spec；路径类 flag 不写默认值，绝不凭空造路径。
+    """
+    if not isinstance(spec, (list, tuple)):
+        return list(args)
+    groups: list[list] = []
+    i = 0
+    while i < len(args):
+        if _is_flag(args[i]):
+            j = i + 1
+            while j < len(args) and not _is_flag(args[j]):
+                j += 1
+            groups.append([args[i], args[i:j], False])
+            i = j
         else:
-            out[i + 1] = v
+            groups.append([None, [args[i]], True])   # 孤立 token 视为多余
+            i += 1
+
+    out: list[str] = []
+    for item in spec:
+        if not isinstance(item, dict):
+            continue
+        flag = item.get("flag")
+        default = item.get("default")
+        bool_flag = bool(item.get("bool"))
+        if not isinstance(flag, str) or not flag:
+            continue
+        want: list[str] | None                     # None=缺失不补；[]=补裸 flag；["v"]=补带值
+        if bool_flag:
+            want = []
+        elif default is None:
+            want = None
+        else:
+            want = [str(default)]
+        kept = False
+        for g in groups:
+            if g[0] != flag or g[2]:
+                continue
+            g[2] = True
+            if kept:                                # 重复出现的 flag 只留第一组
+                continue
+            if want is None:
+                out.extend(g[1])                    # 路径/尺寸类：值原样保留
+            elif not want:
+                out.append(flag)                    # 布尔类：只留 flag，后面的杂项删掉
+            else:
+                old = g[1][1:1 + len(want)]
+                out.extend([flag] + (old if old else want))
+            kept = True
+        if not kept and want is not None:
+            out.extend([flag] + want)
     return out
 
 
@@ -260,28 +300,13 @@ def apply(cfg: dict, stem: str, rules: dict) -> tuple[dict, list[str]]:
 
     a = rules.get("args") or {}
     if isinstance(a, dict):
-        args = [str(x) for x in (out.get("args") or [])]
-        before = list(args)
-        drop = a.get("drop") or []
-        if isinstance(drop, list):
-            args = _drop(args, drop)
-        sets = a.get("set") or {}
-        if isinstance(sets, dict):
-            args = _set(args, sets)
-        append = a.get("append") or []
-        if isinstance(append, list) and append:
-            block = [str(x) for x in append]
-            # 幂等：已经追加过的同一段先去掉，避免每次 setup 都累加一遍
-            start = 0
-            while start + len(block) <= len(args):
-                if args[start:start + len(block)] == block:
-                    del args[start:start + len(block)]
-                else:
-                    start += 1
-            args.extend(block)
-        if args != before:
-            out["args"] = args
-            changes.append(f"args: {before} -> {args}")
+        canonical = a.get("canonical")
+        if isinstance(canonical, list) and canonical:
+            before = [str(x) for x in (out.get("args") or [])]
+            args = _canonical(before, canonical)
+            if args != before:
+                out["args"] = args
+                changes.append(f"args: {before} -> {args}")
 
     vision = rules.get("vision")
     if isinstance(vision, dict):

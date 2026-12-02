@@ -22,11 +22,20 @@
   发现不到引擎时该项不生效（保留原配置的 exe），不会写入假路径。
 - `vision.exe`：可选，替换视觉编码器路径，默认 `{VISION}`（发现顺序同上，环境变量为
   `MAYA_QWEN_VISION_EXE`，回落 `build-vision/bin/` 或 `build-vision-hip/bin/`）。删掉这个键就不动它。
-- `env`：合并进配置的 env；同名键以规则为准。
-- `args.set`：按 flag 覆盖/追加值，如 `"--kv": "q8_0"`。
-- `args.drop`：删掉这些 flag 及其值，如 `["--ple-io"]`。
-- `args.append`：整段追加，如 `["--my-flag", "value"]`。
-- 顺序固定：`drop` → `set` → `append`。
+- `env`：合并进配置的 env；当前为空，不往配置里塞示例变量。
+- `args.canonical`：权威 flag 清单，按 Strata 生成的 `strata-swift-iq3_s.json`
+  对齐（`setup.py` 调用 `strata_control/setup_config.py`）。只作用于 `args`，不碰其他字段：
+  - **重叠保留**：清单里已有且原配置也有的 flag，值一律保持 project-maya 写的原样
+    （`--pack` / `--native` / `--ple-gguf` / `--expert-profile` / `--mtp` 的路径，
+    `--max-context`、`--kv`、`--vram-reserve-mib` 的数值都不覆盖）；
+  - **缺失补充**：原配置没有的按 setup 默认值补上 `--expert-cache auto`、`--prefill auto`、
+    `--spec 4`、`--spec-min-p 0.5`、`--kv int8`、`--resident-experts`、`--vision`、
+    `--vram-reserve-mib 700`；路径类 flag 没有默认值，缺失时不补，绝不凭空造路径；
+  - **多余删除**：清单外的 flag（如项目原版的 `--ple-io`、旧的 `--kv-resident`、
+    `--resident-budget-gib`、`--mmap-experts`、`--mtp-max-t`）连同其值一起删除，重复项只留第一组；
+  - **顺序**：最终按清单排列：`--pack` / `--native` / `--ple-gguf` / `--expert-profile` /
+    `--expert-cache` / `--prefill` / `--spec` / `--spec-min-p` / `--mtp` / `--max-context` /
+    `--kv` / `--resident-experts` / `--vision` / `--vram-reserve-mib`。
 
 引擎放在任意位置时，启动前设一次环境变量即可，无需改规则代码：
 

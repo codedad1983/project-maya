@@ -39,9 +39,10 @@ def load_wrapper():
 RULES = {"match": ["maya-cyber-frost", "maya-qwen-ud-iq2_xs"],
          "exe": "D:/my/maya-qwen.exe",
          "env": {"MY_TOKEN": "secret"},
-         "args": {"set": {"--kv": "q8_0", "--spec": "8"},
-                  "drop": ["--ple-io", "--vision"],
-                  "append": ["--my-flag", "v"]},
+         "args": {"canonical": [{"flag": "--pack"}, {"flag": "--native"},
+                                {"flag": "--kv", "default": "q8_0"},
+                                {"flag": "--spec", "default": "8"},
+                                {"flag": "--my-flag", "default": "v"}]},
          "vision": {"exe": "D:/my/vision.exe"}}
 
 
@@ -54,13 +55,14 @@ def cfg_sample():
 
 
 class Apply(unittest.TestCase):
-    def test_replaces_exe_env_vision_and_all_three_arg_ops(self):
+    def test_replaces_exe_env_vision_and_canonical_args(self):
         new, changes = O.apply(cfg_sample(), "maya-cyber-frost", RULES)
         self.assertEqual(new["exe"], "D:/my/maya-qwen.exe")
         self.assertEqual(new["vision"]["exe"], "D:/my/vision.exe")
         self.assertEqual(new["env"], {"MAYA_THREADS": "8", "MY_TOKEN": "secret"})
-        self.assertEqual(new["args"], ["--pack", "/m", "--native", "/m/x.gguf", "--kv", "q8_0",
-                                       "--max-context", "65536", "--spec", "8", "--my-flag", "v"])
+        # 重叠的 --kv 保留原值 int8，缺失的 --spec/--my-flag 补上，清单外的参数删除
+        self.assertEqual(new["args"], ["--pack", "/m", "--native", "/m/x.gguf", "--kv", "int8",
+                                       "--spec", "8", "--my-flag", "v"])
         self.assertEqual(len(changes), 4)
 
     def test_hip_suffix_matches_the_same_base_stem(self):
@@ -75,26 +77,6 @@ class Apply(unittest.TestCase):
                 new, changes = O.apply(cfg, stem, RULES)
                 self.assertEqual(changes, [])
                 self.assertEqual(new, cfg)
-
-    def test_set_adds_missing_flag_pair(self):
-        cfg = {"args": ["--pack", "/m"]}
-        new, _ = O.apply(cfg, "maya-cyber-frost", {"args": {"set": {"--kv": "q8_0"}}})
-        self.assertEqual(new["args"], ["--pack", "/m", "--kv", "q8_0"])
-
-    def test_drop_removes_boolean_flag_token_only(self):
-        cfg = {"args": ["--pack", "/m", "--vision", "--kv", "int8"]}
-        new, _ = O.apply(cfg, "maya-cyber-frost", {"args": {"drop": ["--vision"]}})
-        self.assertEqual(new["args"], ["--pack", "/m", "--kv", "int8"])
-
-    def test_drop_removes_flag_with_its_value(self):
-        cfg = {"args": ["--pack", "/m", "--ple-io", "mmap", "--kv", "int8"]}
-        new, _ = O.apply(cfg, "maya-cyber-frost", {"args": {"drop": ["--ple-io"]}})
-        self.assertEqual(new["args"], ["--pack", "/m", "--kv", "int8"])
-
-    def test_order_is_drop_then_set_then_append(self):
-        rules = {"args": {"drop": ["--kv"], "set": {"--kv": "new"}, "append": ["--tail"]}}
-        new, _ = O.apply({"args": ["--kv", "old", "--pack", "/m"]}, "maya-cyber-frost", rules)
-        self.assertEqual(new["args"], ["--pack", "/m", "--kv", "new", "--tail"])
 
     def test_placeholders(self):
         rules = {"exe": "{ROOT}/engines/{stem}.exe"}
@@ -117,11 +99,10 @@ class Apply(unittest.TestCase):
                              {"env": {"K": "new"}})
         self.assertIn("env.K: 'old' -> 'new'", changes)
 
-    def test_bool_values_become_on_off(self):
-        rules = {"args": {"set": {"--flag": True}}, "env": {"B": False}}
-        new, _ = O.apply({"args": [], "env": {}}, "maya-cyber-frost", rules)
-        self.assertEqual(new["args"], ["--flag", "on"])
-        self.assertEqual(new["env"], {"B": "off"})
+    def test_env_bool_values_become_on_off(self):
+        new, _ = O.apply({"args": []}, "maya-cyber-frost", {"env": {"B": False, "C": True}})
+        self.assertEqual(new["env"], {"B": "off", "C": "on"})
+        self.assertEqual(new["args"], [])
 
 
 class EngineDiscovery(unittest.TestCase):
@@ -284,7 +265,57 @@ class RulesAndFiles(unittest.TestCase):
         cfg = self.d / "maya-cyber-frost.json"
         cfg.write_text(json.dumps(cfg_sample()), encoding="utf-8")
         self.assertTrue(O.apply_file(cfg))          # 不传 rules，用模块内嵌 RULES 即可生效
-        self.assertIn("--my-flag", json.loads(cfg.read_text())["args"])
+        self.assertIn("--spec-min-p", json.loads(cfg.read_text())["args"])
+
+    def test_default_args_match_attachment_flag_set(self):
+        # 与 Strata 生成的 strata-swift-iq3_s.json 一致：重叠保留原值、缺失补齐、多余删除，
+        # 顺序按 setup。附件里的机器专属路径绝不写进规则。
+        new, _ = O.apply(cfg_sample(), "maya-cyber-frost", O.RULES)
+        self.assertEqual(new["args"],
+                         ["--pack", "/m", "--native", "/m/x.gguf", "--expert-cache", "auto",
+                          "--prefill", "auto", "--spec", "4", "--spec-min-p", "0.5",
+                          "--max-context", "65536", "--kv", "int8", "--resident-experts",
+                          "--vision", "--vram-reserve-mib", "700"])
+        self.assertEqual(new["env"], cfg_sample()["env"])   # 示例占位 env 已删除
+
+    def test_canonical_keeps_overlapping_values_untouched(self):
+        cfg = cfg_sample()
+        cfg["args"] = ["--pack", "my/pack", "--native", "my/q.gguf", "--spec", "8",
+                       "--kv", "q8_0", "--max-context", "131072", "--vram-reserve-mib", "1024"]
+        new, _ = O.apply(cfg, "maya-cyber-frost", O.RULES)
+        self.assertIn(["--spec", "8"], [new["args"][i:i + 2]
+                                        for i in range(len(new["args"]) - 1)])
+        self.assertIn("--kv", new["args"])
+        self.assertEqual(new["args"][new["args"].index("--kv") + 1], "q8_0")
+        self.assertEqual(new["args"][new["args"].index("--max-context") + 1], "131072")
+        self.assertEqual(new["args"][new["args"].index("--vram-reserve-mib") + 1], "1024")
+
+    def test_canonical_drops_extras_and_adds_missing(self):
+        cfg = cfg_sample()
+        cfg["args"] = ["--pack", "/m", "--kv", "int8", "--kv-resident", "32768",
+                       "--resident-budget-gib", "20", "--mmap-experts", "--ple-io", "ram",
+                       "--mtp-max-t", "1", "--vision"]
+        new, _ = O.apply(cfg, "maya-cyber-frost", O.RULES)
+        for extra in ("--kv-resident", "--resident-budget-gib", "--mmap-experts",
+                      "--ple-io", "--mtp-max-t"):
+            self.assertNotIn(extra, new["args"])
+        self.assertIn("--spec-min-p", new["args"])
+        self.assertIn("--resident-experts", new["args"])
+        self.assertIn("--vram-reserve-mib", new["args"])
+
+    def test_canonical_never_invents_paths(self):
+        new, _ = O.apply({"args": ["--kv", "int8"]}, "maya-cyber-frost", O.RULES)
+        for path_flag in ("--pack", "--native", "--ple-gguf", "--expert-profile", "--mtp"):
+            self.assertNotIn(path_flag, new["args"])
+
+    def test_canonical_drops_duplicate_flags_and_is_idempotent(self):
+        cfg = {"args": ["--kv", "int8", "--kv", "q8_0", "--vision", "--vision"]}
+        first, _ = O.apply(cfg, "maya-cyber-frost", O.RULES)
+        self.assertEqual(first["args"].count("--kv"), 1)
+        self.assertEqual(first["args"].count("--vision"), 1)
+        second, changes = O.apply(first, "maya-cyber-frost", O.RULES)
+        self.assertEqual(second, first)
+        self.assertEqual(changes, [])
 
     def test_bad_match_raises_overlay_error(self):
         with patch.object(O, "RULES", {"match": "maya-cyber-frost"}):
