@@ -349,5 +349,53 @@ class ArtifactPlacement(unittest.TestCase):
         self.assertEqual((models / mm).stat().st_ino, old.stat().st_ino)   # 硬链接，一份数据
 
 
+class PackSourcesFormat(unittest.TestCase):
+    """sources.json 的 files 必须是 [{name,size,mtime_ns}] 列表：maya.pack_stale() 按这个格式读，
+    写成 {路径: 大小} 字典会让启动时的 server_command() 崩在 r.get()。"""
+
+    def setUp(self):
+        self.m = load_wrapper()
+        self.d = Path(tempfile.mkdtemp(prefix="maya-qwen-sources-"))
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        self.gguf = self.d / "IQ3_S-00001-of-00002.gguf"
+        self.gguf.write_bytes(b"gguf")
+        self.pack = self.d / "pack"
+        for name in self.m.PACK_FILES:
+            p = self.pack / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("{}", encoding="utf-8")
+
+    def _run_setup_again(self):
+        """已建好的 pack：不该重建；这里 mock 掉工具调用，只让它核对/迁移记账。"""
+        with patch.object(self.m, "S") as s:
+            s.source_hash.return_value = "HASH"
+            s.run.side_effect = AssertionError("pack 已建好不该重建工具")
+            self.m.qwen_pack(SimpleNamespace(), self.m.FAMILIES["qwen"], "Q2_0", self.d, [self.gguf])
+
+    def test_new_format_is_accepted_by_maya_pack_stale(self):
+        (self.pack / self.m.PACK_SOURCES).write_text(json.dumps(
+            {"files": self.m.pack_source_records([self.gguf]), "tools": ["HASH"]}), encoding="utf-8")
+        self._run_setup_again()
+        self.assertIsNone(self.m.maya.pack_stale(self.pack, [self.gguf]))
+
+    def test_old_dict_format_is_migrated_without_rebuilding(self):
+        (self.pack / self.m.PACK_SOURCES).write_text(json.dumps(
+            {"files": {str(self.gguf): self.gguf.stat().st_size}, "tools": ["HASH"]}), encoding="utf-8")
+        self._run_setup_again()
+        rec = json.loads((self.pack / self.m.PACK_SOURCES).read_text(encoding="utf-8"))
+        self.assertIsInstance(rec["files"], list)
+        self.assertEqual(rec["files"][0]["name"], self.gguf.name)
+        self.assertIsNone(self.m.maya.pack_stale(self.pack, [self.gguf]))
+
+    def test_fresh_pack_writes_list_records(self):
+        with patch.object(self.m, "S") as s:
+            s.source_hash.return_value = "HASH"
+            self.m.qwen_pack(SimpleNamespace(), self.m.FAMILIES["qwen"], "Q2_0", self.d, [self.gguf])
+            s.run.assert_called_once()
+        rec = json.loads((self.pack / self.m.PACK_SOURCES).read_text(encoding="utf-8"))
+        self.assertIsInstance(rec["files"], list)
+        self.assertIsNone(self.m.maya.pack_stale(self.pack, [self.gguf]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -590,6 +590,32 @@ def fetch_mtp_layer(a, pack: Path, quiet_yes: bool) -> Path | None:
     return rt
 
 
+def pack_source_records(files: list) -> list:
+    """sources.json 的 files 记录：必须是 list[{name,size,mtime_ns}]，maya.pack_stale() 按这个格式读。"""
+    return [{"name": f.name, "size": f.stat().st_size, "mtime_ns": f.stat().st_mtime_ns} for f in files]
+
+
+def read_pack_sources(pack: Path, files: list) -> dict | None:
+    """读 pack 的 sources.json；旧版 dict 格式（{路径: 大小}）就地迁移成列表，避免 maya.pack_stale() 崩掉。"""
+    path = pack / PACK_SOURCES
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    cur = rec.get("files")
+    if isinstance(cur, dict):                       # 旧版记账：路径 -> size，没有 mtime
+        rec["files"] = [{"name": Path(k).name, "size": v,
+                         "mtime_ns": Path(k).stat().st_mtime_ns if Path(k).exists() else 0}
+                        for k, v in cur.items()]
+        try:
+            path.write_text(json.dumps(rec, indent=1), encoding="utf-8")
+        except OSError:
+            pass
+    elif not isinstance(cur, list):
+        return None
+    return rec
+
+
 def qwen_pack(a, fam: dict, model: str, d: Path, files: list) -> Path:
     """pack：tools/iq_pack.py 建全部张量索引 + 小数权重 + 分词器（专家与 n-gram 表留在 GGUF 里原位读）；
     源文件与工具没变时跳过重建。unsloth/gyro 走 --compat-bf16（GSQ 系原生 BF16，不需要）。"""
@@ -599,12 +625,9 @@ def qwen_pack(a, fam: dict, model: str, d: Path, files: list) -> Path:
     hashes = [S.source_hash(tools)] if hasattr(S, "source_hash") else None
     if not getattr(a, "repack", False) and (pack / "index.txt").exists() and (pack / "dense.bin").exists() \
             and all((pack / f).exists() for f in PACK_FILES):
-        rec = {}
-        try:
-            rec = json.loads((pack / PACK_SOURCES).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-        same_src = all(str(d / f.name) in (rec.get("files") or {}) for f in files[:1])
+        rec = read_pack_sources(pack, files) or {}
+        names = {r.get("name") for r in (rec.get("files") or [])}
+        same_src = all(f.name in names for f in files)
         if same_src and (hashes is None or rec.get("tools") == hashes):
             ok(f"pack 已建好: {pack}")
             return pack
@@ -620,7 +643,7 @@ def qwen_pack(a, fam: dict, model: str, d: Path, files: list) -> Path:
     if profile.exists():
         shutil.copyfile(profile, pack / "expert-profile.bin")
     (pack / PACK_SOURCES).write_text(json.dumps(
-        {"files": {str(f): f.stat().st_size for f in files}, "tools": hashes,
+        {"files": pack_source_records(files), "tools": hashes,
          "built": time.strftime("%Y-%m-%d %H:%M")}, indent=1), encoding="utf-8")
     ok(f"pack: {pack}")
     return pack
