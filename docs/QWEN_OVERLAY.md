@@ -1,17 +1,13 @@
 # Qwen 配置外挂使用说明
 
-两个入口共用 `tools/qwen_overlay.py` 里内嵌的 `RULES` 字典，没有单独的规则文件。
-**原始代码零改动**：`maya.py`、`serve/`、`tools/` 已有文件一行未改。
+两个入口共用 `tools/qwen_overlay.py` 里内嵌的 `RULES` 字典。
 
-外挂属于本项目，文件放在项目内（`maya-qwen.py`、`tools/qwen_overlay.py`、
-`tools/test_qwen_overlay.py`、本文档）。`.tools/` 只放项目范围以外的工具
-（Python 运行时、下载的安装包等）。
+外挂文件：`maya-qwen.py`、`tools/qwen_overlay.py`、`tools/test_qwen_overlay.py`、本文档。
 
-## 1. 规则（调用即生效）
+## 1. 规则
 
-规则直接写在 `tools/qwen_overlay.py` 顶部的 `RULES` 字典里，没有 `enabled` 开关：
-**调用了外挂入口就会生效**（`maya-qwen.py` 做 setup，或执行
-`python tools/qwen_overlay.py apply`）；不调用则完全透明，不需要配置开关。
+规则写在 `tools/qwen_overlay.py` 顶部的 `RULES` 字典里，调用入口即生效
+（`maya-qwen.py` 做 setup，或执行 `python tools/qwen_overlay.py apply`）。
 按需修改下面的覆盖项即可：
 
 - `match`：受影响的 config stem。默认 `maya-cyber-frost` / `maya-qwen-ud-iq2_xs`，
@@ -66,9 +62,9 @@ export MAYA_QWEN_VISION_EXE="$HOME/engines/strata-vision-hip"   # 可选
 另一后端的目录仍会作为兜底查找，不会改错平台的二进制。判断只影响**发现目录**，
 不调用任何 GPU 工具；显式 `MAYA_QWEN_EXE` / `MAYA_QWEN_VISION_EXE` 始终优先。
 
-## 2. 选一种调用方式（调用即生效）
+## 2. 调用方式
 
-### 模式二：wrapper（setup 时自动生成就带覆盖）
+### 用 wrapper 做 setup，生成的配置自带覆盖
 
 用 `maya-qwen.py` 代替 `maya.py` 做安装：
 
@@ -98,10 +94,9 @@ v1.1.16 把项目从 Strata 改名为 Maya，`maya.py` 用
 因此：
 - 从 `maya-qwen.py`（或改指它的 run 脚本）启动 → 迁移已停掉，`exe` 稳定保持 strata；
 - 从 `maya.py` 启动 → 没有任何包装层，`exe` 会被改回 `maya(.exe)`；
-- 需要恢复迁移时，`maya-qwen.py` 里留了 `_original_rename_programs` /
-  `_original_fix_config_names` 可以拿回原版实现。
+- 要恢复迁移就改用 `maya.py`。
 
-### 模式三：手动后处理（对已有配置改）
+### 手动处理已有配置
 
 ```
 python tools/qwen_overlay.py apply --dry-run     # 预览，不写盘
@@ -127,9 +122,6 @@ python -m unittest tools.test_setup_qwen tools.test_maya_quants
 
 - 无 GPU / 无 nvcc，本机不验证推理正确性；发现不到规定的可执行文件名时配置保持原样、
   setup 继续，问题要到启动引擎时才暴露；找到路径后也不验证它能否真正启动。
-- 改名迁移是在 `maya-qwen.py` 里**全局停掉**的（不区分模型家族）：走这个入口时，
-  v1.1.16 之前装的其他家族老配置不会自动从 strata 改名迁移过来。本项目按你的要求
-  不需要这层老版本兼容。
-- `maya-qwen.py` 的 `_make_config_wrapper` 用 `*args, **kwargs` 透传；
-  上游改 `write_config_qwen` 签名时通常无需改。
-- 上游若改了 Qwen 配置的文件名，`qwen_overlay.STEMS` 与 `RULES["match"]` 要同步；有测试覆盖会暴露。
+- 改名迁移是在 `maya-qwen.py` 里全局停掉的（不区分模型家族）：走这个入口时，
+  其他家族老配置不会自动从 strata 改名迁移过来。
+- 上游若改了 Qwen 配置的文件名，`qwen_overlay.STEMS` 与 `RULES["match"]` 要同步。

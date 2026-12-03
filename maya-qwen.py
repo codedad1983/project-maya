@@ -1,4 +1,4 @@
-"""maya-qwen - Maya 的启动入口，带 Qwen 配置外挂（模式二：显式 wrapper）。
+"""maya-qwen - Maya 的启动入口，带 Qwen 配置外挂（显式 wrapper）。
 
 用法与 maya.py 完全相同，只是把入口换成本文件：
 
@@ -6,10 +6,10 @@
     python maya-qwen.py                              # 正常启动已装好的模型
     ./maya.sh  →  改成  python maya-qwen.py           # run 脚本里也换一行
 
-做了什么：导入 maya，替换它的三个函数，其余一切（参数、流程、TUI、服务启动）都由原版
+做了什么：导入 maya，直接覆盖它的三个函数，其余一切（参数、流程、TUI、服务启动）都由
 maya.main() 负责，行为逐字不变：
 
-  1. write_config_qwen —— 原始函数写盘并返回 cfg_path 后，外挂读回这个 json、按
+  1. write_config_qwen —— 原版写盘并返回 cfg_path 后，外挂读回这个 json、按
      tools/qwen_overlay.py 内嵌的 RULES 覆盖 exe/args/env/vision、再写回去，
      并把配套的 run 脚本改指本文件（否则从脚本启动时下面两个空实现不生效）。
   2. rename_programs —— 换成空实现。
@@ -25,8 +25,7 @@ server_command() 都会跑一遍：
 
 本外挂的引擎名正是 strata，与这张迁移表撞名，所以直接停掉它。
 
-调用本入口即生效（没有 enabled 开关）：不调用 maya-qwen.py 就完全透明。
-原始代码 maya.py / serve/ / tools/ 一行未改。
+从本入口启动即启用外挂。
 """
 from __future__ import annotations
 
@@ -42,26 +41,27 @@ import qwen_overlay as O  # noqa: E402  (tools/，外挂规则层)
 
 
 # ---------------------------------------------------------------- 1. setup：写盘后应用规则
-def _make_config_wrapper(original):
-    """包一层：先让原版把配置写好并生成 run 脚本，再对落盘的 Qwen config 应用外挂。"""
+# 覆盖前留下上游函数，覆盖版直接调用。
+maya_write_config_qwen = maya.write_config_qwen
+maya_rename_programs = maya.rename_programs
+maya_fix_config_names = maya.fix_config_names
 
-    def wrapped(*args, **kwargs):
-        # 走模块变量，便于测试替换；正常运行时它就是原版
-        cfg_path = globals()["_original_write_config_qwen"](*args, **kwargs)
-        try:
-            changes = O.apply_file(Path(cfg_path))
-            if changes:
-                print("[qwen-overlay] 已覆盖 " + str(cfg_path.name), flush=True)
-                for c in changes:
-                    print("  " + c, flush=True)
-            note = repoint_run_script(Path(cfg_path))
-            if note:
-                print("[qwen-overlay] " + note, flush=True)
-        except Exception as e:                      # 外挂不阻塞 setup，失败时配置保持原样
-            print(f"[qwen-overlay] 覆盖失败，配置保持原样: {e}", file=sys.stderr, flush=True)
-        return cfg_path
 
-    return wrapped
+def write_config_qwen(*args, **kwargs):
+    """覆盖版：先让上游写好配置和 run 脚本，再应用外挂规则。"""
+    cfg_path = maya_write_config_qwen(*args, **kwargs)
+    try:
+        changes = O.apply_file(Path(cfg_path))
+        if changes:
+            print("[qwen-overlay] 已覆盖 " + str(cfg_path.name), flush=True)
+            for c in changes:
+                print("  " + c, flush=True)
+        note = repoint_run_script(Path(cfg_path))
+        if note:
+            print("[qwen-overlay] " + note, flush=True)
+    except Exception as e:                          # 外挂不阻塞 setup，失败时配置保持原样
+        print(f"[qwen-overlay] 覆盖失败，配置保持原样: {e}", file=sys.stderr, flush=True)
+    return cfg_path
 
 
 def repoint_run_script(cfg_path: Path) -> str | None:
@@ -105,38 +105,10 @@ def noop_fix_config_names(cfg):
     return False
 
 
-# ---------------------------------------------------------------- 统一安装
-_MARK = "_qwen_overlay_wrapper"       # 标在替换实现上：已经装过，重复导入时不叠加
-_KEEP = "_qwen_overlay_original"      # 标在替换实现上：它替换掉的原版，需要时能拿回去
-
-
-def _install(name, replacement):
-    """三个函数都走这里装：maya.<name> = replacement，幂等（重复导入 / reload 不叠加）。"""
-    current = getattr(maya, name)
-    if getattr(current, _MARK, False):
-        return current
-    setattr(replacement, _MARK, True)
-    setattr(replacement, _KEEP, current)
-    setattr(maya, name, replacement)
-    return replacement
-
-
-def _original(name):
-    """当前 maya.<name> 如果是本入口装上的，返回它替换掉的原版；否则返回它自己。"""
-    current = getattr(maya, name)
-    return getattr(current, _KEEP, current)
-
-
-# 1: 包装（要跑原版）  2、3: 空实现（停掉迁移）
-_installed_write_config_qwen = _install("write_config_qwen",
-                                        _make_config_wrapper(_original("write_config_qwen")))
-_installed_rename_programs = _install("rename_programs", noop_rename_programs)
-_installed_fix_config_names = _install("fix_config_names", noop_fix_config_names)
-
-# 原版留档：停掉迁移只对本入口生效，需要时从这里拿回原实现
-_original_write_config_qwen = _original("write_config_qwen")
-_original_rename_programs = _original("rename_programs")
-_original_fix_config_names = _original("fix_config_names")
+# ---------------------------------------------------------------- 直接覆盖
+maya.write_config_qwen = write_config_qwen
+maya.rename_programs = noop_rename_programs
+maya.fix_config_names = noop_fix_config_names
 
 
 if __name__ == "__main__":

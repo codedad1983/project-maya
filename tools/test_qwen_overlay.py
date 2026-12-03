@@ -1,9 +1,8 @@
 """tools/test_qwen_overlay.py - tools/qwen_overlay.py 与 maya-qwen.py 的测试。
 
-外挂是新增文件，不改 maya.py / serve/ / tools/ 已有代码。这里验证：规则内嵌在
-qwen_overlay.py 的 RULES 里（无需单独 json）、调用即生效（无 enabled 开关）、
+这里验证：规则内嵌在 qwen_overlay.py 的 RULES 里、
 只在 Qwen 的两个 config 上生效、
-exe/args/env/vision 的覆盖语义、幂等、坏规则不破坏配置、CLI 的 dry-run、
+exe/args/env/vision 的覆盖语义、坏规则不破坏配置、CLI 的 dry-run、
 以及 wrapper 确实在 write_config_qwen 写盘后应用了规则。
 
     python -m unittest tools.test_qwen_overlay -v
@@ -27,13 +26,21 @@ _WRAPPER_CACHE = {}
 
 
 def load_wrapper():
-    """maya-qwen.py 文件名带连字符，按路径加载成模块；全测试共享一份，避免重复包裹。"""
+    """maya-qwen.py 文件名带连字符，按路径加载成模块；全测试共享一份。"""
     if "m" not in _WRAPPER_CACHE:
         spec = importlib.util.spec_from_file_location("maya_qwen_under_test", ROOT / "maya-qwen.py")
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
         _WRAPPER_CACHE["m"] = m
     return _WRAPPER_CACHE["m"]
+
+
+def fresh_maya():
+    """加载一份未覆盖的 maya.py，供测试上游函数的原始行为。"""
+    spec = importlib.util.spec_from_file_location("maya_clean_for_test", ROOT / "maya.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
 
 
 RULES = {"match": ["maya-cyber-frost", "maya-qwen-ud-iq2_xs"],
@@ -277,9 +284,7 @@ class RulesAndFiles(unittest.TestCase):
         self.assertIsInstance(O.RULES, dict)
         self.assertFalse((ROOT / "tools" / "qwen-overlay.json").exists())
 
-    def test_calling_overlay_is_the_only_switch(self):
-        # 调用即生效：没有 enabled 键，load_rules() 直接返回规则本身
-        self.assertNotIn("enabled", O.RULES)
+    def test_load_rules_returns_the_rules(self):
         self.assertIs(O.load_rules(), O.RULES)
         self.assertEqual(O.load_rules({}), {})
 
@@ -457,20 +462,34 @@ class MigrationDisabled(unittest.TestCase):
         self.build = self.d / "build"
         self.build.mkdir()
 
-    def test_all_three_are_installed_once(self):
-        for name in ("write_config_qwen", "rename_programs", "fix_config_names"):
-            with self.subTest(name=name):
-                self.assertTrue(getattr(self.maya, name)._qwen_overlay_wrapper)
-        again = load_wrapper()                       # 重复导入不叠加
-        self.assertIs(self.maya.rename_programs, again.maya.rename_programs)
-        self.assertIs(self.maya.fix_config_names, again.maya.fix_config_names)
-        self.assertIs(self.maya.write_config_qwen, again.maya.write_config_qwen)
-
-    def test_noops_are_the_originals_kept_for_reference(self):
+    def test_all_three_are_overwritten(self):
         self.assertIs(self.maya.rename_programs, self.m.noop_rename_programs)
         self.assertIs(self.maya.fix_config_names, self.m.noop_fix_config_names)
-        self.assertEqual(self.m._original_rename_programs.__name__, "rename_programs")
-        self.assertEqual(self.m._original_fix_config_names.__name__, "fix_config_names")
+        self.assertIs(self.maya.write_config_qwen, self.m.write_config_qwen)
+        # 上游实现在覆盖前存成模块变量，供覆盖版直接调用
+        original = self.m.maya_write_config_qwen
+        self.assertEqual(original.__name__, "write_config_qwen")
+        self.assertIsNot(original, self.maya.write_config_qwen)
+
+    def test_write_config_qwen_calls_the_saved_upstream_directly(self):
+        calls = []
+        cfg_path = Path("x.json")
+
+        def upstream(*args, **kwargs):
+            calls.append((args, kwargs))
+            return cfg_path
+
+        with patch.object(self.m, "maya_write_config_qwen", upstream), \
+                patch.object(self.m.O, "apply_file", return_value=[]):
+            self.assertIs(self.m.write_config_qwen("a", b=2), cfg_path)
+        self.assertEqual(calls, [(("a",), {"b": 2})])       # 参数原样透传
+        self.assertIs(self.maya.write_config_qwen, self.m.write_config_qwen)
+
+    def test_noops_replace_maya_functions(self):
+        self.assertIs(self.maya.rename_programs, self.m.noop_rename_programs)
+        self.assertIs(self.maya.fix_config_names, self.m.noop_fix_config_names)
+        self.assertIsNot(self.maya.rename_programs, fresh_maya().rename_programs)
+        self.assertIsNot(self.maya.fix_config_names, fresh_maya().fix_config_names)
 
     def test_rename_programs_noop_moves_nothing(self):
         engine = self.build / "strata.exe"
@@ -494,13 +513,14 @@ class MigrationDisabled(unittest.TestCase):
         self.assertEqual(cfg["vision"]["exe"], str(engine))
 
     def test_original_would_have_renamed_it(self):
-        # 空实现确实在起作用：原版同样条件下会把 strata.exe 改成 maya.exe
+        # 空实现确实在起作用：未覆盖的原版同样条件下会把 strata.exe 改成 maya.exe
         engine = self.build / "strata.exe"
         engine.write_text("binary", encoding="utf-8")
         (self.build / "maya.exe").write_text("binary", encoding="utf-8")
         cfg = {"exe": str(engine), "args": []}
-        with patch.object(self.maya, "ROOT", self.d):
-            self.assertTrue(self.m._original_fix_config_names(cfg))
+        clean = fresh_maya()
+        with patch.object(clean, "ROOT", self.d):
+            self.assertTrue(clean.fix_config_names(cfg))
         self.assertEqual(cfg["exe"], str(self.build / "maya.exe"))
 
 
@@ -545,11 +565,10 @@ class RunScriptRepoint(unittest.TestCase):
         cfg_path.write_text(json.dumps(cfg_sample()), encoding="utf-8")
         script = self.d / "run-maya-cyber-frost.bat"
         script.write_text(f'"C:/py.exe" "{self.d / "maya.py"}" --config x.json\r\n', encoding="utf-8")
-        self.assertEqual(self.m._original_write_config_qwen.__name__, "write_config_qwen")
-        with patch.object(self.m.O, "apply_file", return_value=["exe: replaced"]) as applied, \
-                patch.object(self.m, "ROOT", self.d), \
-                patch.object(self.m, "_original_write_config_qwen", return_value=cfg_path):
-            self.assertEqual(self.m._installed_write_config_qwen("a"), cfg_path)
+        with patch.object(self.m, "maya_write_config_qwen", lambda *a, **kw: cfg_path), \
+                patch.object(self.m.O, "apply_file", return_value=["exe: replaced"]) as applied, \
+                patch.object(self.m, "ROOT", self.d):
+            self.assertEqual(self.m.write_config_qwen("a"), cfg_path)
         applied.assert_called_once_with(cfg_path)
         self.assertIn("maya-qwen.py", script.read_text(encoding="utf-8"))
 
@@ -558,16 +577,16 @@ class Wrapper(unittest.TestCase):
     def test_wrapper_overlay_error_does_not_break_setup(self):
         m = load_wrapper()
         cfg_path = Path("x.json")
-        with patch.object(m.O, "apply_file", side_effect=m.O.OverlayError("bad rules")), \
-                patch.object(m, "_original_write_config_qwen", return_value=cfg_path):
-            self.assertEqual(m._installed_write_config_qwen(), cfg_path)
+        with patch.object(m, "maya_write_config_qwen", lambda *a, **kw: cfg_path), \
+                patch.object(m.O, "apply_file", side_effect=m.O.OverlayError("bad rules")):
+            self.assertEqual(m.write_config_qwen(), cfg_path)
 
     def test_wrapper_overlay_failure_does_not_break_setup(self):
         m = load_wrapper()
         cfg_path = Path("maya-cyber-frost.json")
-        with patch.object(m.O, "apply_file", side_effect=RuntimeError("rules broke")), \
-                patch.object(m, "_original_write_config_qwen", return_value=cfg_path):
-            self.assertEqual(m._installed_write_config_qwen(), cfg_path)
+        with patch.object(m, "maya_write_config_qwen", lambda *a, **kw: cfg_path), \
+                patch.object(m.O, "apply_file", side_effect=RuntimeError("rules broke")):
+            self.assertEqual(m.write_config_qwen(), cfg_path)
 
 
 if __name__ == "__main__":

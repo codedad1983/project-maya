@@ -1,18 +1,17 @@
-"""qwen_overlay - Qwen config 的外挂覆盖层（原始代码零改动）。
+"""qwen_overlay - Qwen config 的外挂覆盖层。
 
-规则直接写在下方 RULES 字典里，不再依赖单独的 json 文件。
+规则写在下方 RULES 字典里。
 args 的 flag 集合与拼装顺序取自 Strata 生成的 strata-swift-iq3_s.json（setup.py 调用
 strata_control/setup_config.py）：与 project-maya 重叠的 flag 保留原值（路径、上下文、
 KV 等一律不动），缺少的按 setup 默认值补齐，多余的删除。只改 args，不碰其他字段。
 
 两个入口共用这一套规则：
 
-  模式二（wrapper）：maya-qwen.py 在 write_config_qwen 写盘后调用 apply_file()
-  模式三（手动）：  python tools/qwen_overlay.py apply [--dry-run]
+  wrapper：maya-qwen.py 在 write_config_qwen 写盘后调用 apply_file()
+  手动：    python tools/qwen_overlay.py apply [--dry-run]
 
 设计要点：
   - 只对 Qwen 的两个 config stem 生效，其他文件一律原样放行；
-  - 调用即生效，没有 enabled 开关；不调用就完全透明；
   - apply() 是纯函数，返回新 dict 和改动描述，绝不原地改入参；
   - 原配置有 exe / vision.exe 时：发现到 Strata 可执行文件就替换，发现不到保持原样；
     原配置没有这两个字段就不补；
@@ -34,7 +33,6 @@ ROOT = Path(__file__).resolve().parents[1]
 STEMS = ("maya-cyber-frost", "maya-qwen-ud-iq2_xs")
 
 # ---------------------------------------------------------------- 规则（在这里改）
-# 只要调用本模块（wrapper 或 CLI）规则就生效，没有 enabled 开关；不想介入就不调用。
 # 占位符：{ROOT}=项目根，{stem}=配置名（含 -hip 后缀），{ENGINE}=程序化发现的引擎可执行文件，
 # {ENGINE_DIR}=其所在目录，{VISION}=程序化发现的视觉编码器可执行文件。
 # 以下默认就用占位符，不在代码里写死任何本机绝对路径。
@@ -360,7 +358,7 @@ def configs(root: Path = ROOT) -> list[Path]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Qwen config 外挂覆盖层")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("apply", help="把规则应用到现有 Qwen 配置（模式三）")
+    p = sub.add_parser("apply", help="把规则应用到现有 Qwen 配置")
     p.add_argument("--config", help="只处理这一个配置（默认：项目根下全部 Qwen 配置）")
     p.add_argument("--dry-run", action="store_true", help="只打印将做的改动，不写盘")
     a = ap.parse_args(argv)
