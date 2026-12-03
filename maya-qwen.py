@@ -6,14 +6,18 @@
     python maya-qwen.py                              # 正常启动已装好的模型
     ./maya.sh  →  改成  python maya-qwen.py           # run 脚本里也换一行
 
-做了什么：导入 maya，直接覆盖它的三个函数，其余一切（参数、流程、TUI、服务启动）都由
-maya.main() 负责，行为逐字不变：
+做了什么：导入 maya，直接覆盖它的四个函数和下载基址 HF，其余一切（参数、流程、TUI、服务启动）
+都由 maya.main() 负责，行为逐字不变：
 
   1. write_config_qwen —— 原版写盘并返回 cfg_path 后，外挂读回这个 json、按
      tools/qwen_overlay.py 内嵌的 RULES 覆盖 exe/args/env/vision、再写回去，
      并把配套的 run 脚本改指本文件（否则从脚本启动时下面两个空实现不生效）。
   2. rename_programs —— 换成空实现。
   3. fix_config_names —— 换成空实现（返回 False）。
+  4. set_up_qwen —— 换成空实现（返回 None：跳过 Qwen 的 setup 流程，
+     main() 按"模型未下载"正常退出 0，不会崩）。
+  5. maya.HF —— 换成 hf-mirror.com 镜像（file_url 等下载 URL 都经它 format）。
+     注意：tools/ds4/vision_pack.py 有自己独立的 HF，不走本镜像。
 
 为什么要 2、3：v1.1.16 把项目从 Strata 改名为 Maya，maya.py 用
 OLD_NAMES = {"strata": "maya", "strata-vision": "maya-vision", ...} 做迁移，而每次启动
@@ -45,11 +49,11 @@ import qwen_overlay as O  # noqa: E402  (tools/，外挂规则层)
 maya_write_config_qwen = maya.write_config_qwen
 maya_rename_programs = maya.rename_programs
 maya_fix_config_names = maya.fix_config_names
+maya_set_up_qwen = maya.set_up_qwen
 
-
-def write_config_qwen(*args, **kwargs):
+def write_config_qwen(a, pc: dict, meta: dict, pack: Path, gguf: Path, ctx: int, models: Path, d: Path, vision: dict | None = None, quant: str = "q5_k_m", ple: Path | None = None) -> Path:
     """覆盖版：先让上游写好配置和 run 脚本，再应用外挂规则。"""
-    cfg_path = maya_write_config_qwen(*args, **kwargs)
+    cfg_path = maya_write_config_qwen(a, pc, meta, pack, gguf, ctx, models, d, vision, quant, ple)
     try:
         changes = O.apply_file(Path(cfg_path))
         if changes:
@@ -92,24 +96,28 @@ def repoint_run_script(cfg_path: Path) -> str | None:
 
 
 # ---------------------------------------------------------------- 2、3. 启动：停掉改名迁移
-def noop_rename_programs(*args, **kwargs):
+def rename_programs() -> None:
     """maya.rename_programs 的空实现：不把 strata(.exe) 改名成 maya(.exe)。"""
     return None
 
 
-def noop_fix_config_names(cfg):
+def fix_config_names(cfg: dict) -> bool:
     """maya.fix_config_names 的空实现：不把配置里的 strata 路径改成 maya。
 
     返回 False = "配置没被改过"，原版于是不再把配置写回磁盘，外挂写的 exe 原样保留。
     """
     return False
 
+def set_up_qwen(a, prev: dict) -> Path | None:
+    return None
 
 # ---------------------------------------------------------------- 直接覆盖
 maya.write_config_qwen = write_config_qwen
-maya.rename_programs = noop_rename_programs
-maya.fix_config_names = noop_fix_config_names
+maya.rename_programs = rename_programs
+maya.fix_config_names = fix_config_names
+maya.set_up_qwen = set_up_qwen
 
+maya.HF = "https://hf-mirror.com/{repo}/resolve/{revision}/{path}"
 
 if __name__ == "__main__":
     sys.exit(maya.main())
