@@ -14,10 +14,12 @@
          家族 qwen(ISTA GSQ-RCO) / swift / coder / unsloth(UD 系列) / gyro；
        · UI 选择：choose()（在终端里走 setup_tui 界面）选家族、尺寸、上下文、是否看图；
        · 下载：默认 hf-mirror.com（HF_ENDPOINT 环境变量可覆盖），S.download 断点续传，
-         逐文件 sha256 核验；
-       · pack：tools/iq_pack.py（--compat-bf16 按家族）+ expert-profile 拷贝；
-       · MTP 草稿层：tools/mtp_fetch.py → mtp_pack.py → mtp_rt.py（离线不阻塞）；
-       · vision：mmproj 下载 + 配置 "vision" 段（strata-vision 由下方 engine_exe/vision_exe 发现）；
+         逐文件 sha256 核验（GGUF 放 <models>/<家族+尺寸>/）；
+       · pack：tools/iq_pack.py（--compat-bf16 按家族）+ expert-profile 拷贝，落在 <模型>/pack/；
+       · MTP 草稿层：tools/mtp_fetch.py → mtp_pack.py → mtp_rt.py（离线不阻塞），
+         三段产物都在 <模型>/pack/mtp/（src/、mtp-q2_0.gguf、rt/），跟 pack 一起按档位隔离；
+       · vision：mmproj 放 <models>/ 根与家族目录平级、跨家族共用（同 sha 的旧副本硬链接复用），
+         配置写 "vision" 段（strata-vision 由下方 engine_exe/vision_exe 发现）；
        · 配置：写 maya-qwen-*.json（exe=strata 引擎，只发现不编译，MAYA_QWEN_EXE 可显式指定）
          和 run-*.bat/.sh（指向本文件），返回 cfg_path 交给 main() 启动。
   2. rename_programs —— 换成空实现（不把 strata(.exe) 改名成 maya(.exe)）。
@@ -275,7 +277,6 @@ QWEN_CONTEXTS = [8192, 32768, 65536, 131072, 204800, 262144]      # 模型原生
 QWEN_KV_BYTES = 12 * (2 * 2 * 256 + 2 * 2 * 256 // 64 * 2 + 128)  # 每 context token 的 KV 字节（int8）
 QWEN_KV = "int8"
 HF_ENDPOINT_DEFAULT = "https://hf-mirror.com"
-MTP_DIR = ROOT / "data" / "mtp"                                   # MTP 张量与草稿层（跨模型共享）
 PACK_SOURCES = "sources.json"
 PACK_FILES = ("index.txt", "native_experts.txt", "dense.bin", "tokenizer/vocab.json", "tokenizer/merges.txt",
               "tokenizer/tokenizer.json", "tokenizer/chat_template.jinja", "tokenizer/token_type.json")
@@ -562,15 +563,17 @@ def fetch_model(a, fam_key: str, fam: dict, model: str, d: Path) -> list:
     return files
 
 
-def fetch_mtp_layer(a, quiet_yes: bool) -> Path | None:
+def fetch_mtp_layer(a, pack: Path, quiet_yes: bool) -> Path | None:
     """MTP 草稿层：Qwen 原 checkpoint 的 ~5 GB MTP 张量 → q2_0 GGUF → 运行时文件。
-    返回 <pack 外共享目录> 的 mtp 运行时目录；离线/停止时返回 None（模型照跑，无草稿加速）。"""
+    三段产物都在 <pack>/mtp 下（src/、mtp-q2_0.gguf、rt/），跟 pack 一起按模型档位隔离；
+    返回 rt 目录；离线/停止时返回 None（模型照跑，无草稿加速）。"""
     step(6, "MTP 草稿层（speculative decoding，输出约 2x 快）")
-    rt = MTP_DIR / "rt"
+    mtp = pack / "mtp"
+    rt = mtp / "rt"
     if (rt / "experts.bin").exists():
         ok(f"MTP 草稿层已建好: {rt}")
         return rt
-    src = MTP_DIR / "src"
+    src = mtp / "src"
     say("  只下载 Qwen3.8-Flash-Next 原 checkpoint 里 MTP 块的 ~5 GB 张量（tools/mtp_fetch.py，断点续传）...")
     r = S.run([sys.executable, str(ROOT / "tools" / "mtp_fetch.py"), "fetch", "--out", str(src)], check=False)
     rc = 0 if r is None else r.returncode
@@ -579,7 +582,7 @@ def fetch_mtp_layer(a, quiet_yes: bool) -> Path | None:
              "有网后重跑本 setup 会补上")
         return None
     say("  打包成 q2_0 的 MTP GGUF，再转成运行时文件 ...")
-    gguf_out = MTP_DIR / "mtp-q2_0.gguf"
+    gguf_out = mtp / "mtp-q2_0.gguf"
     S.run([sys.executable, str(ROOT / "tools" / "mtp_pack.py"), "--src", str(src), "--experts", "q2_0",
            "--out", str(gguf_out)])
     S.run([sys.executable, str(ROOT / "tools" / "mtp_rt.py"), "--gguf", str(gguf_out), "--out", str(rt)])
@@ -623,8 +626,9 @@ def qwen_pack(a, fam: dict, model: str, d: Path, files: list) -> Path:
     return pack
 
 
-def qwen_vision(a, fam: dict, d: Path, gguf: Path, vexe: str | None) -> dict | None:
-    """配置的 "vision" 段：mmproj 下载核验 + strata-vision；缺任何一环返回 None（纯文本，说明原因）。"""
+def qwen_vision(a, fam: dict, d: Path, gguf: Path, vexe: str | None, models: Path) -> dict | None:
+    """配置的 "vision" 段（附件 setup.py 的放置规则）：mmproj 放 <models>/<文件名>，与家族目录平级、
+    跨家族共用一份；已有同 sha 的副本直接复用（硬链接），不重复下载，最后做 sha256 核验。"""
     step(8, "看图（视觉编码器）")
     if getattr(a, "no_vision", False):
         ok("跳过（--no-vision）：模型只读文本")
@@ -634,14 +638,34 @@ def qwen_vision(a, fam: dict, d: Path, gguf: Path, vexe: str | None) -> dict | N
              "编好后重跑 setup，或设 MAYA_QWEN_VISION_EXE")
         return None
     mm = fam["mmproj"]
-    dst = d / "vision" / mm
+    dst = models / mm
     repo = fam["mmproj_hf"]
     pin = REPO_PIN_MAP.get(repo, {}).get(mm)
     if pin is None:
         warn(f"清单里没有 {mm} 的 sha256 pin：跳过看图")
         return None
     size, sha = pin
-    download_pinned(mmproj_url(fam), dst, size, sha, f"视觉编码器 {mm}")
+    reused = False
+    if not dst.exists():
+        # 同 sha 的副本：其他家族/尺寸的根目录，或旧版 <模型>/vision/ 下的那份（大小+sha 都对才算）
+        places = dict.fromkeys([models / mm, *models.glob(f"*/{mm}"), *models.glob(f"*/vision/{mm}")])
+        for src in places:
+            if not src.is_file() or src.stat().st_size != size:
+                continue
+            if not (file_verified(src, sha) or sha256_ok(src, sha)):
+                continue
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                os.link(src, dst)
+                mark_verified(dst, sha)
+                ok(f"{mm}: 复用 {src.parent.name} 的副本（硬链接，不重复下载）")
+            except OSError:                            # 跨盘：直接指过去，不复制几个 GB
+                dst = src
+                ok(f"{mm}: 复用 {dst}（跨盘，直接引用）")
+            reused = True
+            break
+    if not reused and not file_verified(dst, sha):     # 已有的未核验文件交给它核验/重下
+        download_pinned(mmproj_url(fam), dst, size, sha, f"视觉编码器 {mm}")
     ok(f"看图：ON —— {vexe} 配 {mm}（只在请求带图时启动，不占显存）")
     return {"exe": str(vexe), "mmproj": str(dst), "model": str(gguf), "gpu": True}
 
@@ -742,11 +766,11 @@ def set_up_qwen(a, prev: dict) -> Path | None:
     pack = qwen_pack(a, fam, model, d, files)
 
     # 5. MTP 草稿层（离线不阻塞）
-    mtp_rt = fetch_mtp_layer(a, yes)
+    mtp_rt = fetch_mtp_layer(a, pack, yes)
 
     # 6. 看图
     vexe = find_vision_engine()
-    vision = qwen_vision(a, fam, d, files[0], vexe) if want_vision else None
+    vision = qwen_vision(a, fam, d, files[0], vexe, qwen_models_dir(a)) if want_vision else None
 
     # 7. 配置 + run 脚本
     return qwen_config(a, fam_key, fam, model, d, pack, files, ctx, qwen_models_dir(a),

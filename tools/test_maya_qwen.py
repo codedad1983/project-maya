@@ -284,7 +284,7 @@ class RunScriptRepoint(unittest.TestCase):
         args_ns = SimpleNamespace(port=8080, host=None, api_key=None, env=None)
         with patch.object(self.m, "ROOT", self.d), \
                 patch.object(self.m, "find_engine", lambda: str(exe)), \
-                patch.object(self.m.maya, "write_run_script", fake_run_script):
+                patch.object(self.m, "write_run_script", fake_run_script):
             out = self.m.qwen_config(args_ns, "gyro", self.m.FAMILIES["gyro"], "Gyro-S", self.d,
                                      self.d / "pack", [self.d / "g.gguf"], 65536, self.d,
                                      None, None, False, [0])
@@ -297,6 +297,56 @@ class RunScriptRepoint(unittest.TestCase):
         self.assertIn("--max-context", cfg["args"])
         self.assertEqual(cfg["installer"]["family"], "gyro")
         self.assertIn("maya-qwen.py", script.read_text(encoding="utf-8"))   # 脚本不再直连 maya.py
+
+
+class ArtifactPlacement(unittest.TestCase):
+    """MTP 跟 pack 走、mmproj 在 models 根跨家族共享（附件 setup.py 的放置规则）。"""
+
+    def setUp(self):
+        self.m = load_wrapper()
+        self.d = Path(tempfile.mkdtemp(prefix="maya-qwen-place-"))
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+
+    def test_mtp_runtime_lives_under_pack(self):
+        pack = self.d / "Q2_0" / "pack"
+        rt = pack / "mtp" / "rt"
+        rt.mkdir(parents=True)
+        (rt / "experts.bin").write_bytes(b"x")
+        with patch.object(self.m.S, "run", side_effect=AssertionError("已建好就不该再跑工具")):
+            got = self.m.fetch_mtp_layer(SimpleNamespace(), pack, True)
+        self.assertEqual(got, rt)
+        self.assertFalse((self.d / "data" / "mtp").exists())          # 不再写项目 data 目录
+
+    def test_mmproj_is_shared_at_models_root(self):
+        models = self.d / "models"
+        models.mkdir()
+        fam = self.m.FAMILIES["qwen"]
+        mm = fam["mmproj"]
+        _, sha = self.m.REPO_PIN_MAP[fam["mmproj_hf"]][mm]
+        dst = models / mm
+        dst.write_bytes(b"shared")
+        (models / self.m.VERIFIED).write_text(json.dumps({mm: sha}), encoding="utf-8")
+        with patch.object(self.m, "download_pinned", side_effect=AssertionError("已核验就不该下载")):
+            out = self.m.qwen_vision(SimpleNamespace(no_vision=False), fam, models / "Q2_0",
+                                     models / "Q2_0" / "a.gguf", "vision-exe", models)
+        self.assertEqual(out["mmproj"], str(dst))                    # 与家族目录平级，不在 <模型>/vision/
+
+    def test_existing_mmproj_copy_is_reused_by_hardlink(self):
+        models = self.d / "models"
+        fam = self.m.FAMILIES["gyro"]
+        mm = fam["mmproj"]
+        size, sha = self.m.REPO_PIN_MAP[fam["mmproj_hf"]][mm]
+        old = models / "Gyro-M" / "vision" / mm                       # 旧版布局留下的副本
+        old.parent.mkdir(parents=True)
+        with old.open("wb") as f:                                     # 稀疏文件：逻辑大小对，不真占 900 MB
+            f.truncate(size)
+        (old.parent / self.m.VERIFIED).write_text(json.dumps({mm: sha}), encoding="utf-8")
+        with patch.object(self.m, "download_pinned", side_effect=AssertionError("同 sha 副本不该重下")):
+            out = self.m.qwen_vision(SimpleNamespace(no_vision=False), fam, models / "Gyro-M",
+                                     models / "Gyro-M" / "g.gguf", "vision-exe", models)
+        self.assertEqual(out["mmproj"], str(models / mm))
+        self.assertEqual((models / mm).stat().st_size, size)
+        self.assertEqual((models / mm).stat().st_ino, old.stat().st_ino)   # 硬链接，一份数据
 
 
 if __name__ == "__main__":
