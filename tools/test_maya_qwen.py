@@ -290,7 +290,7 @@ class RunScriptRepoint(unittest.TestCase):
                                      None, None, False, [0])
 
         self.assertEqual(out, self.d / "maya-qwen-gyro-Gyro-S.json")
-        cfg = self.m.maya.N.env_in(json.loads(out.read_text(encoding="utf-8")))
+        cfg = self.m.N.env_in(json.loads(out.read_text(encoding="utf-8")))
         self.assertEqual(cfg["exe"], str(exe))
         self.assertIn("--pack", cfg["args"])
         self.assertIn(str(self.d / "pack"), cfg["args"])

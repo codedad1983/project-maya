@@ -7,19 +7,19 @@
     ./maya.sh  →  改成  python maya-qwen.py # run 脚本里也换一行
 
 做了什么：导入 maya，覆盖它的三个函数和下载基址 HF，其余一切（参数、流程、TUI、服务启动）
-都由 maya.main() 负责：
+都由 main() 负责：
 
   1. set_up_qwen —— 全新实现（抛弃 maya 自带的 CYBER-FROST/UD-IQ2_XS 清单）：
        · 清单解析：下方 FAMILIES/MODELS + 每文件 (bytes, sha256) 与 revision pin，
          家族 qwen(ISTA GSQ-RCO) / swift / coder / unsloth(UD 系列) / gyro；
-       · UI 选择：maya.choose()（在终端里走 setup_tui 界面）选家族、尺寸、上下文、是否看图；
+       · UI 选择：choose()（在终端里走 setup_tui 界面）选家族、尺寸、上下文、是否看图；
        · 下载：默认 hf-mirror.com（HF_ENDPOINT 环境变量可覆盖），S.download 断点续传，
          逐文件 sha256 核验；
        · pack：tools/iq_pack.py（--compat-bf16 按家族）+ expert-profile 拷贝；
        · MTP 草稿层：tools/mtp_fetch.py → mtp_pack.py → mtp_rt.py（离线不阻塞）；
        · vision：mmproj 下载 + 配置 "vision" 段（strata-vision 由下方 engine_exe/vision_exe 发现）；
        · 配置：写 maya-qwen-*.json（exe=strata 引擎，只发现不编译，MAYA_QWEN_EXE 可显式指定）
-         和 run-*.bat/.sh（指向本文件），返回 cfg_path 交给 maya.main() 启动。
+         和 run-*.bat/.sh（指向本文件），返回 cfg_path 交给 main() 启动。
   2. rename_programs —— 换成空实现（不把 strata(.exe) 改名成 maya(.exe)）。
   3. fix_config_names —— 换成空实现（不把配置里的 strata 路径改成 maya）。
   4. maya.HF —— 换成 hf-mirror.com（maya 的下载 URL 都经它 format）。
@@ -51,9 +51,11 @@ ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
 import setup as S  # noqa: E402  (项目根 setup.py：S.UI / say / step / ok / warn / fail / run / ask / download)
-import maya  # noqa: E402  (项目根，原版入口)
+import maya  # noqa: E402  (项目根：仅用于末尾的 monkeypatch 赋值，方法调用一律走下方 from import)
 
 from setup import ask, fail, ok, say, step, warn  # noqa: E402  (S.UI 存在时 ask/choose 自动走 TUI 界面)
+from maya import (N, choose, keep_args, main, mem_gb, parse_env, read_json,  # noqa: E402
+                  sha256_checked, sha256_ok, write_run_script)
 
 
 # ============================================================ 模型清单（Strata setup.py v0.2.14 提取）
@@ -370,10 +372,10 @@ def download_pinned(url: str, dst: Path, size: int, sha: str, what: str) -> None
         return
 
     def check() -> bool:
-        if maya.sha256_ok(dst, sha):
+        if sha256_ok(dst, sha):
             mark_verified(dst, sha)
             return True
-        if maya.sha256_checked(dst, sha):      # 旧记账命中
+        if sha256_checked(dst, sha):      # 旧记账命中
             mark_verified(dst, sha)
             return True
         return False
@@ -498,7 +500,7 @@ def choose_qwen_family(prev: dict, yes: bool) -> str:
     default = keys.index(was) if was in keys else keys.index(QWEN_FAMILY_DEFAULT)
     rows = [(f"{d['title']}（{m}）" if (m := ", ".join(qwen_sizes(k))) else d["title"], d.get("by"), d.get("about"))
             for k, d in FAMILIES.items() if qwen_sizes(k)]
-    pick = maya.choose("Qwen3.8-Flash-Next 的哪个版本?", ["选一个模型家族："], rows, default, yes)
+    pick = choose("Qwen3.8-Flash-Next 的哪个版本?", ["选一个模型家族："], rows, default, yes)
     return keys[pick]
 
 
@@ -516,7 +518,7 @@ def choose_qwen_size(fam_key: str, fam: dict, vram: float, ram: float, prev: dic
             about = f"{d['about']}。显存+内存合计 {d['ram_gb']:.0f} GB。本机: {qwen_fit(m, vram, ram)}"
         rows.append((f"{m}" + ("（推荐）" if fits and m == fits[0] else ""), note, about))
     default = names.index(was) if was in names else (names.index(fits[0]) if fits else 0)
-    pick = maya.choose(f"{fam['title']} 的哪个尺寸?",
+    pick = choose(f"{fam['title']} 的哪个尺寸?",
                        [f"显存 {vram:.0f} GB + 内存 {ram:.0f} GB："], rows, default, yes)
     return names[pick]
 
@@ -528,7 +530,7 @@ def choose_qwen_context(vram: float, prev: dict, yes: bool) -> int:
     rec = next((c for c in reversed(QWEN_CONTEXTS) if c * QWEN_KV_BYTES / 2**30 <= 0.12 * vram), QWEN_CONTEXTS[0])
     rec = prev_ctx if prev_ctx in QWEN_CONTEXTS else rec
     rows = [(f"{c // 1024}K", f"KV 缓存约 {c * QWEN_KV_BYTES / 2**30:.1f} GB 显存", None) for c in QWEN_CONTEXTS]
-    pick = maya.choose("多长的上下文?", [f"推荐 {rec // 1024}K（显存 {vram:.0f} GB）："],
+    pick = choose("多长的上下文?", [f"推荐 {rec // 1024}K（显存 {vram:.0f} GB）："],
                        rows, QWEN_CONTEXTS.index(rec), yes)
     return QWEN_CONTEXTS[pick]
 
@@ -651,7 +653,7 @@ def qwen_config(a, fam_key: str, fam: dict, model: str, d: Path, pack: Path, fil
     step(9, "配置与启动脚本")
     stem = f"maya-qwen-{fam_key}-{model}" + ("-hip" if hip else "")
     cfg_path = ROOT / f"{stem}.json"
-    old = maya.read_json(cfg_path)
+    old = read_json(cfg_path)
     exe = find_engine()
     if exe is None:
         fail("找不到 strata 引擎（build/build-hip 下的 strata(.exe)，PATH 里也没有）",
@@ -669,8 +671,7 @@ def qwen_config(a, fam_key: str, fam: dict, model: str, d: Path, pack: Path, fil
     # 再跑一次 setup：上次手加的引擎开关保留（与上游 keep_args 同一名单）
     KEEP = ("--mtp-max-t", "--kv", "--vram-reserve-mib", "--pool-workers", "--experts-from-gguf", "--ple-io",
             "--expert-profile", "--expert-profile-save", "--resident-budget-gib")
-    if hasattr(maya, "keep_args"):
-        maya.keep_args(old.get("args") or [], args, KEEP)   # 就地改 args；返回值是"保留了哪些"的说明，不是 args
+    keep_args(old.get("args") or [], args, KEEP)   # 就地改 args；返回值是"保留了哪些"的说明，不是 args
     port = a.port or 8080
     cfg = {"exe": str(exe), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
@@ -683,17 +684,16 @@ def qwen_config(a, fam_key: str, fam: dict, model: str, d: Path, pack: Path, fil
         cfg["host"] = a.host
     if a.api_key:
         cfg["api_key"] = a.api_key
-    env = {**(old.get("env") or {}), **maya.parse_env(getattr(a, "env", None) or [])} if hasattr(maya, "parse_env") \
-        else (old.get("env") or {})
+    env = {**(old.get("env") or {}), **parse_env(getattr(a, "env", None) or [])}
     if env:
         cfg["env"] = env
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {"family": fam_key, "quant": model, "qwen_flash_next": True,
                         "models_dir": str(models), "model_dir": str(d),
                         "written": time.strftime("%Y-%m-%d %H:%M")}
-    cfg_path.write_text(json.dumps(maya.N.env_out(cfg), indent=1), encoding="utf-8")
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok(f"配置: {cfg_path}")
-    script = maya.write_run_script(cfg_path, port)
+    script = write_run_script(cfg_path, port)
     note = repoint_run_script(cfg_path)          # 脚本里 maya.py → maya-qwen.py（保住 strata 引擎路径）
     ok(f"启动脚本: {script.name}" + (f" —— {note}" if note else ""))
     return cfg_path
@@ -701,7 +701,7 @@ def qwen_config(a, fam_key: str, fam: dict, model: str, d: Path, pack: Path, fil
 
 def set_up_qwen(a, prev: dict) -> Path | None:
     """Qwen3.8-Flash-Next（5 家族清单版）的完整 setup：PC 检查 → 选择 → 下载 → pack → MTP → 看图 → 配置。
-    返回配置路径（maya.main() 负责启动）；用户拒绝下载时返回 None（main 按未安装退出 0）。"""
+    返回配置路径（main() 负责启动）；用户拒绝下载时返回 None（main 按未安装退出 0）。"""
     step(1, "检查这台 PC")
     yes = getattr(a, "yes", False)
     hip = is_hip()
@@ -711,7 +711,7 @@ def set_up_qwen(a, prev: dict) -> Path | None:
              "装好 NVIDIA 驱动再跑；AMD 卡设 MAYA_QWEN_BACKEND=hip 并先编好 build-hip/strata(.exe)")
     vram = sum(g["vram_gb"] for g in gpus)
     try:
-        ram, _ = maya.mem_gb()
+        ram, _ = mem_gb()
     except Exception:
         ram = S.ram_gb()
     say(f"  显存合计 {vram:.0f} GB，内存 {ram:.0f} GB，后端 {'HIP (AMD)' if hip else 'CUDA (NVIDIA)'}")
@@ -813,4 +813,4 @@ maya.set_up_qwen = set_up_qwen
 maya.HF = f"{HF_ENDPOINT_DEFAULT}/{{repo}}/resolve/{{revision}}/{{path}}"
 
 if __name__ == "__main__":
-    sys.exit(maya.main())
+    sys.exit(main())
