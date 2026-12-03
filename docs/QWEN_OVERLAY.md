@@ -7,11 +7,9 @@
 ## 1. 规则
 
 规则写在 `tools/qwen_overlay.py` 顶部的 `RULES` 字典里，调用入口即生效
-（`maya-qwen.py` 做 setup，或执行 `python tools/qwen_overlay.py apply`）。
-按需修改下面的覆盖项即可：
+（`maya-qwen.py` 做 setup，或执行 `python tools/qwen_overlay.py apply --config <json>`）。
+规则对传入的配置一律生效，不按文件名筛选。按需修改下面的覆盖项即可：
 
-- `match`：受影响的 config stem。默认 `maya-cyber-frost` / `maya-qwen-ud-iq2_xs`，
-  带 `-hip` 后缀的会自动匹配同名基础 stem。别加其他家族的名字。
 - `exe`：整体替换引擎路径。默认 `{ENGINE}`，表示**程序化发现**引擎，不在代码里写死路径。
   发现顺序：`MAYA_QWEN_EXE` 环境变量 → 项目内构建目录 → `PATH`。也可用 `{ROOT}`（项目根）、
   `{stem}`（配置名）、`{ENGINE_DIR}`（引擎所在目录）、`{VISION}` 占位符，或直接写字符串覆盖。
@@ -98,13 +96,12 @@ v1.1.16 把项目从 Strata 改名为 Maya，`maya.py` 用
 
 ### 手动处理已有配置
 
-```
-python tools/qwen_overlay.py apply --dry-run     # 预览，不写盘
-python tools/qwen_overlay.py apply               # 实际写入
-python tools/qwen_overlay.py apply --config maya-cyber-frost-hip.json
-```
+必须指定 json 文件：
 
-只扫描项目根下的 Qwen 配置，其他家族不碰。每次 setup 后跑一次即可。
+```
+python tools/qwen_overlay.py apply --config maya-cyber-frost-hip.json --dry-run   # 预览，不写盘
+python tools/qwen_overlay.py apply --config maya-cyber-frost-hip.json             # 实际写入
+```
 
 ## 3. 验证
 
@@ -124,4 +121,3 @@ python -m unittest tools.test_setup_qwen tools.test_maya_quants
   setup 继续，问题要到启动引擎时才暴露；找到路径后也不验证它能否真正启动。
 - 改名迁移是在 `maya-qwen.py` 里全局停掉的（不区分模型家族）：走这个入口时，
   其他家族老配置不会自动从 strata 改名迁移过来。
-- 上游若改了 Qwen 配置的文件名，`qwen_overlay.STEMS` 与 `RULES["match"]` 要同步。
