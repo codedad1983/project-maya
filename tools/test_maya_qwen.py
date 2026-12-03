@@ -1,0 +1,303 @@
+"""tools/test_maya_qwen.py - maya-qwen.py 入口的测试。
+
+验证：strata 引擎/视觉编码器的程序化发现（环境变量 → 项目构建目录 → PATH，不写死绝对路径）、
+改名迁移被停掉（rename_programs / fix_config_names 空实现、write_config_qwen 不再被覆盖）、
+run 脚本改指 maya-qwen.py、以及 qwen_config() 一次写出最终配置。
+
+    python -m unittest tools.test_maya_qwen -v
+"""
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
+
+
+_WRAPPER_CACHE = {}
+
+
+def load_wrapper():
+    """maya-qwen.py 文件名带连字符，按路径加载成模块；全测试共享一份。"""
+    if "m" not in _WRAPPER_CACHE:
+        spec = importlib.util.spec_from_file_location("maya_qwen_under_test", ROOT / "maya-qwen.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        _WRAPPER_CACHE["m"] = m
+    return _WRAPPER_CACHE["m"]
+
+
+def fresh_maya():
+    """加载一份未覆盖的 maya.py，供测试上游函数的原始行为。"""
+    spec = importlib.util.spec_from_file_location("maya_clean_for_test", ROOT / "maya.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+class EngineDiscovery(unittest.TestCase):
+    """引擎目录程序化发现：环境变量 → 项目 build → PATH；不写死绝对路径。"""
+
+    def setUp(self):
+        self.m = load_wrapper()
+        self.d = Path(tempfile.mkdtemp())
+        self.env_keys = (self.m.ENGINE_ENV, self.m.VISION_ENV, self.m.BACKEND_ENV,
+                         "ROCM_PATH", "HIP_PATH", "PATH")
+        self.saved = {k: os.environ.get(k) for k in self.env_keys}
+        for k in self.env_keys[:-1]:                 # 平台信号也要清掉，测试才能跨机器复现
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_explicit_env_exe_wins(self):
+        exe = self.d / self.m.ENGINE_NAMES[0]
+        exe.touch()
+        with patch.dict(os.environ, {self.m.ENGINE_ENV: str(exe), self.m.VISION_ENV: ""}):
+            self.assertEqual(self.m.find_engine(), str(exe))
+
+    def test_env_may_point_to_directory(self):
+        exe = self.d / self.m.ENGINE_NAMES[-1]
+        exe.touch()
+        with patch.dict(os.environ, {self.m.ENGINE_ENV: str(self.d)}):
+            self.assertEqual(self.m.find_engine(), str(exe))
+
+    def test_project_build_is_discovered_without_env(self):
+        fake_root = self.d / "proj"
+        exe = fake_root / "build" / self.m.ENGINE_NAMES[-1]
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        with patch.object(self.m, "ROOT", fake_root), \
+                patch.dict(os.environ, {self.m.ENGINE_ENV: "", "PATH": ""}):
+            self.assertEqual(self.m.find_engine(), str(exe))
+
+    def test_path_is_last_resort(self):
+        # shutil.which 在 Windows 依赖 PATHEXT，故用带 .exe 的名字
+        exe = self.d / self.m.ENGINE_NAMES[0]
+        exe.touch()
+        with patch.dict(os.environ, {self.m.ENGINE_ENV: "", "PATH": str(self.d)}), \
+                patch.object(self.m, "ROOT", self.d / "no-such-root"):
+            self.assertEqual(self.m.find_engine(), str(exe.resolve()))
+
+    def test_unresolved_engine_returns_none(self):
+        with patch.dict(os.environ, {self.m.ENGINE_ENV: "", "PATH": ""}), \
+                patch.object(self.m, "ROOT", self.d / "no-such-root"):
+            self.assertIsNone(self.m.find_engine())
+
+
+class PlatformDirs(unittest.TestCase):
+    """AMD(HIP) 平台目录名参照源项目：build-hip / build，视觉 build-vision-hip/bin。"""
+
+    def setUp(self):
+        self.m = load_wrapper()
+        self.d = Path(tempfile.mkdtemp())
+        self.env_keys = (self.m.ENGINE_ENV, self.m.VISION_ENV, self.m.BACKEND_ENV,
+                         "ROCM_PATH", "HIP_PATH", "PATH")
+        self.saved = {k: os.environ.get(k) for k in self.env_keys}
+        for k in self.env_keys[:-1]:                 # 清掉显式路径与平台信号（PATH 按需清空）
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _touch(self, rel: Path) -> Path:
+        p = self.d / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+        return p
+
+    def test_backend_env_hip_selects_build_hip(self):
+        exe = self._touch(Path("build-hip") / self.m.ENGINE_NAMES[-1])
+        with patch.object(self.m, "ROOT", self.d), \
+                patch.dict(os.environ, {self.m.BACKEND_ENV: "hip", "PATH": ""}):
+            self.assertTrue(self.m.is_hip())
+            self.assertEqual(self.m.find_engine(), str(exe))
+
+    def test_cuda_selects_build_even_with_build_hip(self):
+        exe = self._touch(Path("build") / self.m.ENGINE_NAMES[-1])
+        self._touch(Path("build-hip") / self.m.ENGINE_NAMES[-1])   # 两个都在时 CUDA 必须用 build
+        with patch.object(self.m, "ROOT", self.d), \
+                patch.dict(os.environ, {self.m.BACKEND_ENV: "cuda", "PATH": ""}):
+            self.assertFalse(self.m.is_hip())
+            self.assertEqual(self.m.find_engine(), str(exe))
+
+    def test_rocm_env_signals_amd(self):
+        exe = self._touch(Path("build-hip") / self.m.ENGINE_NAMES[-1])
+        with patch.object(self.m, "ROOT", self.d), \
+                patch.dict(os.environ, {"ROCM_PATH": "/rocm", "PATH": ""}):
+            self.assertTrue(self.m.is_hip())
+            self.assertEqual(self.m.find_engine(), str(exe))
+
+    def test_explicit_backend_overrides_rocm_env(self):
+        exe = self._touch(Path("build") / self.m.ENGINE_NAMES[-1])
+        with patch.object(self.m, "ROOT", self.d), \
+                patch.dict(os.environ, {"ROCM_PATH": "/rocm", self.m.BACKEND_ENV: "cuda",
+                                        "PATH": ""}):
+            self.assertFalse(self.m.is_hip())
+            self.assertEqual(self.m.find_engine(), str(exe))
+
+    def test_hip_vision_selects_build_vision_hip(self):
+        exe = self._touch(Path("build-vision-hip") / "bin" / self.m.VISION_NAMES[-1])
+        with patch.object(self.m, "ROOT", self.d), \
+                patch.dict(os.environ, {self.m.BACKEND_ENV: "hip", "PATH": ""}):
+            self.assertEqual(self.m.find_vision_engine(), str(exe))
+
+    def test_vision_falls_back_to_hip_engine_build_dir(self):
+        exe = self._touch(Path("build-hip") / self.m.VISION_NAMES[-1])
+        with patch.object(self.m, "ROOT", self.d), \
+                patch.dict(os.environ, {self.m.BACKEND_ENV: "hip", "PATH": ""}):
+            self.assertEqual(self.m.find_vision_engine(), str(exe))
+
+    def test_vision_falls_back_to_cuda_engine_build_dir(self):
+        exe = self._touch(Path("build") / self.m.VISION_NAMES[-1])
+        with patch.object(self.m, "ROOT", self.d), \
+                patch.dict(os.environ, {self.m.BACKEND_ENV: "cuda", "PATH": ""}):
+            self.assertEqual(self.m.find_vision_engine(), str(exe))
+
+
+class MigrationDisabled(unittest.TestCase):
+    """maya.py v1.1.16 的 Strata→Maya 改名迁移会在每次启动覆盖 exe：入口把两个函数换成空实现。"""
+
+    def setUp(self):
+        self.m = load_wrapper()
+        self.maya = self.m.maya
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        self.build = self.d / "build"
+        self.build.mkdir()
+
+    def test_overwrites_are_in_place(self):
+        self.assertIs(self.maya.rename_programs, self.m.rename_programs)
+        self.assertIs(self.maya.fix_config_names, self.m.fix_config_names)
+        self.assertIs(self.maya.set_up_qwen, self.m.set_up_qwen)
+
+    def test_write_config_qwen_is_left_alone(self):
+        # 上游 write_config_qwen 只在 set_up_qwen 函数体内被调用；入口整体替换了 set_up_qwen，
+        # 那条路径不可达，因此不再覆盖它 —— 必须保持上游原样，且配置由 qwen_config() 写全。
+        self.assertEqual(self.maya.write_config_qwen.__module__, self.maya.__name__)
+        self.assertFalse(hasattr(self.m, "write_config_qwen"))
+        self.assertTrue(callable(self.m.qwen_config))
+
+    def test_noops_replace_maya_functions(self):
+        self.assertIs(self.maya.rename_programs, self.m.rename_programs)
+        self.assertIs(self.maya.fix_config_names, self.m.fix_config_names)
+        self.assertIsNot(self.maya.rename_programs, fresh_maya().rename_programs)
+        self.assertIsNot(self.maya.fix_config_names, fresh_maya().fix_config_names)
+
+    def test_rename_programs_noop_moves_nothing(self):
+        engine = self.build / "strata.exe"
+        engine.write_text("binary", encoding="utf-8")
+        (self.build / "strata-ds4.exe").write_text("binary", encoding="utf-8")
+        with patch.object(self.maya, "ROOT", self.d), \
+                patch.object(self.maya, "VBUILD", self.d / "build-vision"):
+            self.assertIsNone(self.maya.rename_programs())
+        self.assertTrue(engine.is_file())                        # 没被改名
+        self.assertTrue((self.build / "strata-ds4.exe").is_file())
+        self.assertFalse((self.build / "maya.exe").exists())     # 也没生成 maya.exe
+
+    def test_fix_config_names_noop_keeps_the_strata_path(self):
+        engine = self.build / "strata.exe"
+        engine.write_text("binary", encoding="utf-8")
+        (self.build / "maya.exe").write_text("binary", encoding="utf-8")   # 原版会命中这一对
+        cfg = {"exe": str(engine), "vision": {"exe": str(engine)}, "args": []}
+        with patch.object(self.maya, "ROOT", self.d):
+            self.assertFalse(self.maya.fix_config_names(cfg))    # False：原版因而不写盘
+        self.assertEqual(cfg["exe"], str(engine))
+        self.assertEqual(cfg["vision"]["exe"], str(engine))
+
+    def test_original_would_have_renamed_it(self):
+        # 空实现确实在起作用：未覆盖的原版同样条件下会把 strata.exe 改成 maya.exe
+        engine = self.build / "strata.exe"
+        engine.write_text("binary", encoding="utf-8")
+        (self.build / "maya.exe").write_text("binary", encoding="utf-8")
+        cfg = {"exe": str(engine), "args": []}
+        clean = fresh_maya()
+        with patch.object(clean, "ROOT", self.d):
+            self.assertTrue(clean.fix_config_names(cfg))
+        self.assertEqual(cfg["exe"], str(self.build / "maya.exe"))
+
+
+class RunScriptRepoint(unittest.TestCase):
+    """run 脚本改指 maya-qwen.py：否则从脚本启动时没有任何包装层，改名迁移照样覆盖 exe。"""
+
+    def setUp(self):
+        self.m = load_wrapper()
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+
+    def test_switches_the_script_to_the_wrapper(self):
+        script = self.d / "run-maya-cyber-frost.bat"
+        script.write_text(f'@echo off\r\ncd /d "{self.d}"\r\n"C:/py.exe" "{self.d / "maya.py"}" '
+                          f'--config x.json\r\n', encoding="utf-8")
+        with patch.object(self.m, "ROOT", self.d):
+            note = self.m.repoint_run_script(self.d / "maya-cyber-frost.json")
+        self.assertIn("maya-qwen.py", script.read_text(encoding="utf-8"))
+        self.assertIn("maya-qwen.py", note)
+
+    def test_is_idempotent(self):
+        script = self.d / "run-maya-cyber-frost.bat"
+        script.write_text(f'"C:/py.exe" "{self.d / "maya-qwen.py"}" --config x.json\r\n', encoding="utf-8")
+        with patch.object(self.m, "ROOT", self.d):
+            note = self.m.repoint_run_script(self.d / "maya-cyber-frost.json")
+        self.assertIn("已经通过", note)
+
+    def test_the_sh_script_too(self):
+        script = self.d / "run-maya-cyber-frost.sh"
+        script.write_text("#!/bin/sh\nexec \"python\" \"" + str(self.d / "maya.py") + '\" --config x.json\n',
+                          encoding="utf-8")
+        with patch.object(self.m, "ROOT", self.d):
+            self.m.repoint_run_script(self.d / "maya-cyber-frost.json")
+        self.assertIn("maya-qwen.py", script.read_text(encoding="utf-8"))
+
+    def test_without_a_script(self):
+        with patch.object(self.m, "ROOT", self.d):
+            self.assertIsNone(self.m.repoint_run_script(self.d / "maya-cyber-frost.json"))
+
+    def test_qwen_config_writes_the_final_config_and_repoints_the_script(self):
+        # 流程：qwen_config() 一次写全配置（没有"写盘后应用规则"这一步），run 脚本改指 maya-qwen.py
+        script = self.d / "run-maya-qwen-gyro-Gyro-S.bat"
+        script.write_text(f'"C:/py.exe" "{self.d / "maya.py"}" --config x.json\r\n', encoding="utf-8")
+        exe = self.d / "build" / "strata.exe"
+
+        def fake_run_script(cfg_path, port):
+            self.assertEqual(cfg_path.name, "maya-qwen-gyro-Gyro-S.json")
+            self.assertEqual(port, 8080)
+            return script
+
+        args_ns = SimpleNamespace(port=8080, host=None, api_key=None, env=None)
+        with patch.object(self.m, "ROOT", self.d), \
+                patch.object(self.m, "find_engine", lambda: str(exe)), \
+                patch.object(self.m.maya, "write_run_script", fake_run_script):
+            out = self.m.qwen_config(args_ns, "gyro", self.m.FAMILIES["gyro"], "Gyro-S", self.d,
+                                     self.d / "pack", [self.d / "g.gguf"], 65536, self.d,
+                                     None, None, False, [0])
+
+        self.assertEqual(out, self.d / "maya-qwen-gyro-Gyro-S.json")
+        cfg = self.m.maya.N.env_in(json.loads(out.read_text(encoding="utf-8")))
+        self.assertEqual(cfg["exe"], str(exe))
+        self.assertIn("--pack", cfg["args"])
+        self.assertIn(str(self.d / "pack"), cfg["args"])
+        self.assertIn("--max-context", cfg["args"])
+        self.assertEqual(cfg["installer"]["family"], "gyro")
+        self.assertIn("maya-qwen.py", script.read_text(encoding="utf-8"))   # 脚本不再直连 maya.py
+
+
+if __name__ == "__main__":
+    unittest.main()
