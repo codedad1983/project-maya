@@ -1,8 +1,7 @@
 """tools/test_qwen_overlay.py - tools/qwen_overlay.py 与 maya-qwen.py 的测试。
 
 这里验证：规则内嵌在 qwen_overlay.py 的 RULES 里、
-只在 Qwen 的两个 config 上生效、
-exe/args/env/vision 的覆盖语义、坏规则不破坏配置、CLI 的 dry-run、
+exe/args/env/vision 的覆盖语义、坏规则不破坏配置、CLI 必须指定 json 且支持 dry-run、
 以及 wrapper 确实在 write_config_qwen 写盘后应用了规则。
 
     python -m unittest tools.test_qwen_overlay -v
@@ -43,8 +42,7 @@ def fresh_maya():
     return m
 
 
-RULES = {"match": ["maya-cyber-frost", "maya-qwen-ud-iq2_xs"],
-         "exe": "D:/my/maya-qwen.exe",
+RULES = {"exe": "D:/my/maya-qwen.exe",
          "env": {"MY_TOKEN": "secret"},
          "args": {"canonical": [{"flag": "--pack"}, {"flag": "--native"},
                                 {"flag": "--kv", "default": "q8_0"},
@@ -72,18 +70,18 @@ class Apply(unittest.TestCase):
                                        "--spec", "8", "--my-flag", "v"])
         self.assertEqual(len(changes), 4)
 
-    def test_hip_suffix_matches_the_same_base_stem(self):
+    def test_hip_suffix_still_applies_and_selects_hip_dir(self):
         new, changes = O.apply(cfg_sample(), "maya-cyber-frost-hip", RULES)
         self.assertTrue(changes)
         self.assertEqual(new["exe"], "D:/my/maya-qwen.exe")
 
-    def test_other_families_are_untouched(self):
-        for stem in ("maya-ds4", "maya-hy4-flash", "maya-inkling-2-mini", "maya-cyber-frost-extra"):
+    def test_any_config_name_is_applied(self):
+        for stem in ("maya-cyber-frost", "maya-ds4", "maya-hy4-flash", "maya-qwen-q2_0",
+                     "maya-qwen-ud-iq2_xs-hip"):
             with self.subTest(stem=stem):
-                cfg = cfg_sample()
-                new, changes = O.apply(cfg, stem, RULES)
-                self.assertEqual(changes, [])
-                self.assertEqual(new, cfg)
+                new, changes = O.apply(cfg_sample(), stem, RULES)
+                self.assertTrue(changes)
+                self.assertEqual(new["exe"], "D:/my/maya-qwen.exe")
 
     def test_placeholders(self):
         rules = {"exe": "{ROOT}/engines/{stem}.exe"}
@@ -397,26 +395,26 @@ class RulesAndFiles(unittest.TestCase):
         self.assertNotIn("exe", new["vision"])
 
     def test_cli_reports_overlay_error(self):
-        with patch.object(O, "apply_file", side_effect=O.OverlayError("bad rules")), \
-                patch.object(O, "configs", return_value=[Path("maya-cyber-frost.json")]):
-            self.assertEqual(O.main(["apply"]), 1)
+        cfg = self.d / "maya-cyber-frost.json"
+        cfg.write_text(json.dumps(cfg_sample()), encoding="utf-8")
+        with patch.object(O, "apply_file", side_effect=O.OverlayError("bad rules")):
+            self.assertEqual(O.main(["apply", "--config", str(cfg)]), 1)
 
-    def test_bad_match_raises_overlay_error(self):
-        with patch.object(O, "RULES", {"match": "maya-cyber-frost"}):
-            with self.assertRaises(O.OverlayError):
-                O.load_rules()
+    def test_cli_requires_config(self):
+        with self.assertRaises(SystemExit) as caught:
+            O.main(["apply"])
+        self.assertEqual(caught.exception.code, 2)
 
-    def test_apply_file_writes_only_matching_config(self):
+    def test_apply_file_writes_any_config(self):
         with patch.object(O, "RULES", RULES):
             cfg = self.d / "maya-cyber-frost.json"
             cfg.write_text(json.dumps(cfg_sample()), encoding="utf-8")
             other = self.d / "maya-ds4.json"
             other.write_text(json.dumps(cfg_sample()), encoding="utf-8")
 
-            self.assertTrue(O.apply_file(cfg))
-            self.assertEqual(json.loads(cfg.read_text())["exe"], "D:/my/maya-qwen.exe")
-            self.assertEqual(O.apply_file(other), [])
-            self.assertEqual(json.loads(other.read_text())["exe"], cfg_sample()["exe"])
+            for path in (cfg, other):
+                self.assertTrue(O.apply_file(path))
+                self.assertEqual(json.loads(path.read_text())["exe"], "D:/my/maya-qwen.exe")
 
     def test_dry_run_does_not_write(self):
         with patch.object(O, "RULES", RULES):
@@ -432,14 +430,6 @@ class RulesAndFiles(unittest.TestCase):
             cfg.write_text("{not json", encoding="utf-8")
             self.assertEqual(O.apply_file(cfg), [])
             self.assertEqual(cfg.read_text(), "{not json")
-
-    def test_configs_only_lists_qwen_stems(self):
-        for name in ("maya-cyber-frost.json", "maya-cyber-frost-hip.json",
-                     "maya-qwen-ud-iq2_xs.json", "maya-ds4.json"):
-            (self.d / name).write_text("{}", encoding="utf-8")
-        got = {p.name for p in O.configs(self.d)}
-        self.assertEqual(got, {"maya-cyber-frost.json", "maya-cyber-frost-hip.json",
-                               "maya-qwen-ud-iq2_xs.json"})
 
     def test_cli_apply_and_dry_run(self):
         with patch.object(O, "RULES", RULES):

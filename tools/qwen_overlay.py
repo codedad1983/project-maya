@@ -8,16 +8,14 @@ KV 等一律不动），缺少的按 setup 默认值补齐，多余的删除。�
 两个入口共用这一套规则：
 
   wrapper：maya-qwen.py 在 write_config_qwen 写盘后调用 apply_file()
-  手动：    python tools/qwen_overlay.py apply [--dry-run]
+  手动：    python tools/qwen_overlay.py apply --config <json> [--dry-run]
 
 设计要点：
-  - 只对 Qwen 的两个 config stem 生效，其他文件一律原样放行；
+  - 对传入的配置一律应用规则，不按文件名筛选；
   - apply() 是纯函数，返回新 dict 和改动描述，绝不原地改入参；
   - 原配置有 exe / vision.exe 时：发现到 Strata 可执行文件就替换，发现不到保持原样；
     原配置没有这两个字段就不补；
   - JSON 读不出来时原样放行，不让外挂把已有配置写坏。
-
-    python tools/qwen_overlay.py apply --dry-run
 """
 from __future__ import annotations
 
@@ -30,7 +28,6 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-STEMS = ("maya-cyber-frost", "maya-qwen-ud-iq2_xs")
 
 # ---------------------------------------------------------------- 规则（在这里改）
 # 占位符：{ROOT}=项目根，{stem}=配置名（含 -hip 后缀），{ENGINE}=程序化发现的引擎可执行文件，
@@ -41,7 +38,6 @@ STEMS = ("maya-cyber-frost", "maya-qwen-ud-iq2_xs")
 #   缺失的用 default/bool 补，清单外的（含重复项）一律删掉。不带 default 的 flag
 #   缺失时不补，避免凭空造路径。
 RULES: dict = {
-    "match": list(STEMS),
     "exe": "{ENGINE}",
     "vision": {"exe": "{VISION}"},
     "env": {},
@@ -150,14 +146,6 @@ def vision_exe(cfg: dict | None = None, stem: str | None = None) -> str | None:
     return _find_executable(VISION_ENV, VISION_NAMES, fallback_dirs=vision_dirs(cfg, stem))
 
 
-def _base_stem(stem: str) -> str:
-    """maya-cyber-frost-hip -> maya-cyber-frost（后端后缀不参与匹配）。"""
-    for suffix in ("-hip", "-metal", "-intel"):
-        if stem.endswith(suffix):
-            return stem[:-len(suffix)]
-    return stem
-
-
 def load_rules(rules: dict | None = None) -> dict:
     """校验并返回规则；结构不对时抛 OverlayError（外挂不会静默改坏配置）。
 
@@ -166,10 +154,6 @@ def load_rules(rules: dict | None = None) -> dict:
     src = RULES if rules is None else rules
     if not isinstance(src, dict):
         raise OverlayError("RULES 必须是字典")
-    match = src.get("match")
-    if match is not None and (not isinstance(match, list) or
-                              not all(isinstance(x, str) for x in match)):
-        raise OverlayError("RULES['match'] 必须是字符串数组")
     return src
 
 
@@ -270,14 +254,7 @@ def _expand_placeholders(value: str, stem: str, cfg: dict | None = None) -> str 
 
 
 def apply(cfg: dict, stem: str, rules: dict) -> tuple[dict, list[str]]:
-    """把规则应用到 cfg 的副本，返回 (新 cfg, 改动描述列表)。不匹配则原样返回。"""
-    base = _base_stem(stem)
-    match = rules.get("match")
-    if match is None:
-        match = list(STEMS)
-    if base not in match:
-        return cfg, []
-
+    """把规则应用到 cfg 的副本，返回 (新 cfg, 改动描述列表)。"""
     out = copy.deepcopy(cfg)
     changes: list[str] = []
 
@@ -334,8 +311,6 @@ def apply_file(path: Path, *, rules: dict | None = None, dry_run: bool = False) 
     p = Path(path)
     if rules is None:
         rules = load_rules()
-    if _base_stem(p.stem) not in (rules.get("match") or list(STEMS)):
-        return []
     try:
         cfg = json.loads(p.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
@@ -348,18 +323,11 @@ def apply_file(path: Path, *, rules: dict | None = None, dry_run: bool = False) 
     return changes
 
 
-def configs(root: Path = ROOT) -> list[Path]:
-    """项目根下、受本外挂管辖的配置（按修改时间倒序）。"""
-    return sorted((p for p in Path(root).glob("maya-*.json")
-                   if _base_stem(p.stem) in STEMS),
-                  key=lambda p: p.stat().st_mtime, reverse=True)
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Qwen config 外挂覆盖层")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("apply", help="把规则应用到现有 Qwen 配置")
-    p.add_argument("--config", help="只处理这一个配置（默认：项目根下全部 Qwen 配置）")
+    p = sub.add_parser("apply", help="把规则应用到指定配置")
+    p.add_argument("--config", required=True, help="要处理的 json 配置文件")
     p.add_argument("--dry-run", action="store_true", help="只打印将做的改动，不写盘")
     a = ap.parse_args(argv)
 
@@ -368,10 +336,7 @@ def main(argv: list[str] | None = None) -> int:
     except OverlayError as e:
         print(f"规则有误: {e}", file=sys.stderr)
         return 1
-    targets = [Path(a.config)] if a.config else configs()
-    if not targets:
-        print("没有找到 Qwen 配置。")
-        return 0
+    targets = [Path(a.config)]
     total = 0
     for t in targets:
         try:
