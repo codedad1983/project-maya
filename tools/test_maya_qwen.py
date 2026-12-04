@@ -22,16 +22,38 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
 
 _WRAPPER_CACHE = {}
+_PATCHED_MAYA = {}
+_PATCHED_QUANTS = {}
 
 
 def load_wrapper():
     """maya-qwen.py 文件名带连字符，按路径加载成模块；全测试共享一份。"""
     if "m" not in _WRAPPER_CACHE:
+        import maya
+        import maya_quants
+        for name in ("rename_programs", "fix_config_names", "set_up_qwen", "HF"):
+            _PATCHED_MAYA[name] = getattr(maya, name)
+        for name in ("MODEL", "SHOWN"):
+            _PATCHED_QUANTS[name] = getattr(maya_quants, name).copy()
         spec = importlib.util.spec_from_file_location("maya_qwen_under_test", ROOT / "maya-qwen.py")
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
         _WRAPPER_CACHE["m"] = m
     return _WRAPPER_CACHE["m"]
+
+
+def tearDownModule():
+    """入口的 monkeypatch 是进程级的：本模块跑完后还原，别影响同进程里的其他测试模块。"""
+    import maya
+    import maya_quants
+    for name, value in _PATCHED_MAYA.items():
+        setattr(maya, name, value)
+    for name, value in _PATCHED_QUANTS.items():
+        getattr(maya_quants, name).clear()
+        getattr(maya_quants, name).update(value)
+    _PATCHED_MAYA.clear()
+    _PATCHED_QUANTS.clear()
+    _WRAPPER_CACHE.clear()
 
 
 def fresh_maya():
@@ -296,6 +318,8 @@ class RunScriptRepoint(unittest.TestCase):
         self.assertIn(str(self.d / "pack"), cfg["args"])
         self.assertIn("--max-context", cfg["args"])
         self.assertEqual(cfg["installer"]["family"], "gyro")
+        self.assertEqual(cfg["installer"]["qwen_quant"], "Gyro-S")
+        self.assertNotIn("quant", cfg["installer"])
         self.assertIn("maya-qwen.py", script.read_text(encoding="utf-8"))   # 脚本不再直连 maya.py
 
 

@@ -54,11 +54,14 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
 import setup as S  # noqa: E402  (项目根 setup.py：S.UI / say / step / ok / warn / fail / run / ask / download)
 import maya  # noqa: E402  (项目根：仅用于末尾的 monkeypatch 赋值，方法调用一律走下方 from import)
+import maya_quants
 
 from setup import ask, fail, ok, say, step, warn  # noqa: E402  (S.UI 存在时 ask/choose 自动走 TUI 界面)
 from maya import (N, choose, keep_args, main, mem_gb, parse_env, read_json,  # noqa: E402
                   sha256_checked, sha256_ok, write_run_script)
 
+maya_quants.MODEL["qwen"] = "Qwen-3.8-Flash-Next"
+maya_quants.SHOWN["qwen"] = "Qwen-3.8-Flash-Next"
 
 # ============================================================ 模型清单（Strata setup.py v0.2.14 提取）
 # ---- 从 Strata setup.py v0.2.14 提取的 Qwen3.8-Flash-Next 清单 ----
@@ -508,7 +511,7 @@ def choose_qwen_family(prev: dict, yes: bool) -> str:
 def choose_qwen_size(fam_key: str, fam: dict, vram: float, ram: float, prev: dict, yes: bool) -> str:
     """选尺寸：每档列 about、下载量、内存需求、本机是否装得下；推荐 = 本机装得下的最小档。"""
     names = qwen_sizes(fam_key)
-    was = (prev.get("installer") or {}).get("quant")
+    was = (prev.get("installer") or {}).get("qwen_quant")
     rows = []
     fits = [m for m in names if qwen_fit(m, vram, ram) == "fits"]
     for m in names:
@@ -735,7 +738,7 @@ def qwen_config(a, fam_key: str, fam: dict, model: str, d: Path, pack: Path, fil
     if env:
         cfg["env"] = env
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {"family": fam_key, "quant": model, "qwen_flash_next": True,
+    cfg["installer"] = {"family": fam_key, "qwen_quant": model, "qwen_flash_next": True,
                         "models_dir": str(models), "model_dir": str(d),
                         "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
