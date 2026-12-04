@@ -855,6 +855,13 @@ def fix_config_names(cfg: dict) -> bool:
     """maya.fix_config_names 的空实现：不把配置里的 strata 路径改成 maya。返回 False = 没改过。"""
     return False
 
+def config_label(cfg: dict) -> str | None:
+    """用于替换界面上的模型信息显示。当前暂不启用，但需保留。"""
+    inst = cfg.get("installer")
+    if not isinstance(inst, dict):
+        return None
+    return inst.get("family") + " · " + inst.get("qwen_quant")
+
 # ============================================================ 直接覆盖
 maya.rename_programs = rename_programs
 maya.fix_config_names = fix_config_names
@@ -863,4 +870,8 @@ maya.set_up_qwen = set_up_qwen
 maya.HF = f"{HF_ENDPOINT_DEFAULT}/{{repo}}/resolve/{{revision}}/{{path}}"
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        say("\nstopped.")
+        sys.exit(1)
