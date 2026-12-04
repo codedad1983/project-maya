@@ -729,10 +729,13 @@ def qwen_config(a, fam_key: str, fam: dict, model: str, d: Path, pack: Path, fil
             "--expert-profile", "--expert-profile-save", "--resident-budget-gib")
     keep_args(old.get("args") or [], args, KEEP)   # 就地改 args；返回值是"保留了哪些"的说明，不是 args
     port = a.port or 8080
+    # 生成的 json 必须带 GPU：HIP 路径上 S.gpus()（只看 NVIDIA）为空时会落到 0 号卡，
+    # 否则 gpu_list(cfg) 返回 []，server.py 不设 HIP_VISIBLE_DEVICES，引擎选卡就没有依据。
+    gpu = gpu_indices or [0]
     cfg = {"exe": str(exe), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
            "model_name": fam["name"],
-           "gpu": gpu_indices,
+           "gpu": gpu,
            "lib_dirs": old.get("lib_dirs") or [], "port": port}
     if vision:
         cfg["vision"] = vision

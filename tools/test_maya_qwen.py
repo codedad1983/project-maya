@@ -315,6 +315,7 @@ class RunScriptRepoint(unittest.TestCase):
         self.assertEqual(out, self.d / "maya-qwen-gyro-Gyro-S.json")
         cfg = self.m.N.env_in(json.loads(out.read_text(encoding="utf-8")))
         self.assertEqual(cfg["exe"], str(exe))
+        self.assertEqual(cfg["gpu"], [0])   # 传入的 gpu_indices=[0] 原样写入
         self.assertIn("--pack", cfg["args"])
         self.assertIn(str(self.d / "pack"), cfg["args"])
         self.assertIn("--max-context", cfg["args"])
@@ -322,6 +323,19 @@ class RunScriptRepoint(unittest.TestCase):
         self.assertEqual(cfg["installer"]["qwen_quant"], "Gyro-S")
         self.assertNotIn("quant", cfg["installer"])
         self.assertIn("maya-qwen.py", script.read_text(encoding="utf-8"))   # 脚本不再直连 maya.py
+
+    def test_qwen_config_defaults_gpu_to_zero_when_no_gpu_detected(self):
+        # HIP 路径上 S.gpus() 只看 NVIDIA，返回空；生成的 json 仍须带一个非空 "gpu" 字段。
+        with patch.object(self.m, "ROOT", self.d), \
+                patch.object(self.m, "find_engine", lambda: str(self.d / "strata")):
+            out = self.m.qwen_config(SimpleNamespace(port=None, host=None, api_key=None, env=None),
+                                     "gyro", self.m.FAMILIES["gyro"], "Gyro-S", self.d,
+                                     self.d / "pack", [self.d / "g.gguf"], 65536, self.d,
+                                     None, None, True, [])
+        cfg = self.m.N.env_in(json.loads(out.read_text(encoding="utf-8")))
+        self.assertEqual(cfg["gpu"], [0])
+        self.assertEqual(cfg["backend"], "hip")
+        self.assertNotIn("--gpu", cfg["args"])   # 只兜底 gpu 字段，不往 args 里塞引擎参数
 
 
 class QwenToolDispatch(unittest.TestCase):
