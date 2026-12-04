@@ -323,6 +323,30 @@ class RunScriptRepoint(unittest.TestCase):
         self.assertIn("maya-qwen.py", script.read_text(encoding="utf-8"))   # 脚本不再直连 maya.py
 
 
+class QwenToolDispatch(unittest.TestCase):
+    """外部工具一律经根目录 qwen_patch.py 转发到 tools/qwen/ 下的同名程序。"""
+
+    TOOLS = ("iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py")
+
+    def setUp(self):
+        self.m = load_wrapper()
+
+    def test_qwen_tool_builds_patch_runner_command(self):
+        for name in self.TOOLS:
+            with self.subTest(tool=name):
+                argv = self.m.qwen_tool(name, "--out", "x")
+                self.assertEqual(argv[0], sys.executable)
+                self.assertEqual(argv[1], str(ROOT / "qwen_patch.py"))
+                self.assertEqual(argv[2:], [name, "--out", "x"])
+                self.assertTrue((ROOT / "tools" / "qwen" / name).is_file())
+
+    def test_wrapper_does_not_launch_top_level_tools(self):
+        src = (ROOT / "maya-qwen.py").read_text(encoding="utf-8")
+        for name in self.TOOLS:
+            with self.subTest(tool=name):
+                self.assertNotIn(f'"tools" / "{name}"', src)
+
+
 class ArtifactPlacement(unittest.TestCase):
     """MTP 跟 pack 走、mmproj 在 models 根跨家族共享（附件 setup.py 的放置规则）。"""
 

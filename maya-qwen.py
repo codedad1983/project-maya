@@ -15,8 +15,9 @@
        · UI 选择：choose()（在终端里走 setup_tui 界面）选家族、尺寸、上下文、是否看图；
        · 下载：默认 hf-mirror.com（HF_ENDPOINT 环境变量可覆盖），S.download 断点续传，
          逐文件 sha256 核验（GGUF 放 <models>/<家族+尺寸>/）；
-       · pack：tools/iq_pack.py（--compat-bf16 按家族）+ expert-profile 拷贝，落在 <模型>/pack/；
-       · MTP 草稿层：tools/mtp_fetch.py → mtp_pack.py → mtp_rt.py（离线不阻塞），
+       · pack：tools/qwen/iq_pack.py（--compat-bf16 按家族）+ expert-profile 拷贝，落在 <模型>/pack/；
+       · MTP 草稿层：tools/qwen/mtp_fetch.py → mtp_pack.py → mtp_rt.py（离线不阻塞），
+         以上工具都经根目录 qwen_patch.py 补齐依赖后调用；
          三段产物都在 <模型>/pack/mtp/（src/、mtp-q2_0.gguf、rt/），跟 pack 一起按档位隔离；
        · vision：mmproj 放 <models>/ 根与家族目录平级、跨家族共用（同 sha 的旧副本硬链接复用），
          配置写 "vision" 段（strata-vision 由下方 engine_exe/vision_exe 发现）；
@@ -51,6 +52,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
+
+PATCH = ROOT / "qwen_patch.py"          # 根目录 runner：先补 _paths，再转发到 tools/qwen 的工具
+QWEN_TOOLS = ROOT / "tools" / "qwen"
+
+
+def qwen_tool(name: str, *args: str) -> list[str]:
+    """一条经 qwen_patch.py 调 tools/qwen/<name> 的命令行（其余参数原样透传）。"""
+    return [sys.executable, str(PATCH), name, *args]
 
 import setup as S  # noqa: E402  (项目根 setup.py：S.UI / say / step / ok / warn / fail / run / ask / download)
 import maya  # noqa: E402  (项目根：仅用于末尾的 monkeypatch 赋值，方法调用一律走下方 from import)
@@ -576,9 +585,8 @@ def fetch_mtp_layer(a, pack: Path, quiet_yes: bool) -> Path | None:
     if (rt / "experts.bin").exists():
         ok(f"MTP 草稿层已建好: {rt}")
         return rt
-    src = mtp / "src"
-    say("  只下载 Qwen3.8-Flash-Next 原 checkpoint 里 MTP 块的 ~5 GB 张量（tools/mtp_fetch.py，断点续传）...")
-    r = S.run([sys.executable, str(ROOT / "tools" / "mtp_fetch.py"), "fetch", "--out", str(src)], check=False)
+    say("  只下载 Qwen3.8-Flash-Next 原 checkpoint 里 MTP 块的 ~5 GB 张量（tools/qwen/mtp_fetch.py，断点续传）...")
+    r = S.run(qwen_tool("mtp_fetch.py", "fetch", "--out", str(mtp)), check=False)
     rc = 0 if r is None else r.returncode
     if rc != 0:
         warn(f"MTP 张量没有取到（exit {rc}，多半是网络不通）：模型照常安装，只是没有草稿加速；"
@@ -586,9 +594,8 @@ def fetch_mtp_layer(a, pack: Path, quiet_yes: bool) -> Path | None:
         return None
     say("  打包成 q2_0 的 MTP GGUF，再转成运行时文件 ...")
     gguf_out = mtp / "mtp-q2_0.gguf"
-    S.run([sys.executable, str(ROOT / "tools" / "mtp_pack.py"), "--src", str(src), "--experts", "q2_0",
-           "--out", str(gguf_out)])
-    S.run([sys.executable, str(ROOT / "tools" / "mtp_rt.py"), "--gguf", str(gguf_out), "--out", str(rt)])
+    S.run(qwen_tool("mtp_pack.py", "--src", str(mtp), "--experts", "q2_0", "--out", str(gguf_out)))
+    S.run(qwen_tool("mtp_rt.py", "--gguf", str(gguf_out), "--out", str(rt)))
     ok(f"MTP 草稿层: {rt}")
     return rt
 
@@ -620,11 +627,11 @@ def read_pack_sources(pack: Path, files: list) -> dict | None:
 
 
 def qwen_pack(a, fam: dict, model: str, d: Path, files: list) -> Path:
-    """pack：tools/iq_pack.py 建全部张量索引 + 小数权重 + 分词器（专家与 n-gram 表留在 GGUF 里原位读）；
-    源文件与工具没变时跳过重建。unsloth/gyro 走 --compat-bf16（GSQ 系原生 BF16，不需要）。"""
+    """pack：tools/qwen/iq_pack.py 建全部张量索引 + 小数权重 + 分词器（专家与 n-gram 表留在 GGUF 里原位读）；
+    经 qwen_patch.py 补齐依赖后调用。源文件与工具没变时跳过重建。unsloth/gyro 走 --compat-bf16（GSQ 系原生 BF16，不需要）。"""
     step(7, "pack（引擎读模型文件用的索引）")
     pack = d / "pack"
-    tools = ("tools/iq_pack.py", "tools/strata_tokenizer.py", "tools/gguf_reader.py")
+    tools = ("qwen_patch.py", "tools/qwen/iq_pack.py", "tools/qwen/strata_tokenizer.py", "tools/qwen/gguf_reader.py")
     hashes = [S.source_hash(tools)] if hasattr(S, "source_hash") else None
     if not getattr(a, "repack", False) and (pack / "index.txt").exists() and (pack / "dense.bin").exists() \
             and all((pack / f).exists() for f in PACK_FILES):
@@ -638,7 +645,7 @@ def qwen_pack(a, fam: dict, model: str, d: Path, files: list) -> Path:
         fail(f"{d} 不可写：pack 要写在 GGUF 旁边")
     say("  写全部张量的索引、小数权重（约 1.5 GB）和分词器（几分钟）...")
     extra = fam.get("pack_args", [])
-    S.run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(files[0]), "--out", str(pack), *extra])
+    S.run(qwen_tool("iq_pack.py", "--gguf", str(files[0]), "--out", str(pack), *extra))
     missing = [f for f in PACK_FILES if not (pack / f).exists()]
     if missing:
         fail(f"pack 构建器没写出 {pack / missing[0]}", "原因见上面的输出")
