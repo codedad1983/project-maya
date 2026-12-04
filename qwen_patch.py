@@ -1,4 +1,4 @@
-"""Run a tools/qwen helper with the modules it expects supplied in-process.
+"""Run a helper (or the dashboard server) with the modules it expects supplied in-process.
 
     python qwen_patch.py <program> [args ...]
 
@@ -11,7 +11,10 @@ modules first, then hands every remaining argument to <program> unchanged, so th
     python qwen_patch.py mtp_rt.py --gguf mtp.gguf --out rt
 
 A program name without a directory is looked up in tools/qwen/; an absolute path is used as-is.
-maya-qwen.py uses this runner for every tool it launches from tools/qwen/.
+
+maya-qwen.py also wraps the dashboard server's command with this runner: every child started here gets the same
+maya_quants names as the wrapper process before serve/server.py imports them (maya.py's own process cannot change a
+child's modules).  No flag is needed — anything launched through this runner is a Qwen context.
 """
 from __future__ import annotations
 
@@ -46,6 +49,17 @@ def _supply_missing_modules() -> None:
     sys.modules["_paths"] = paths
 
 
+def patch_quants() -> None:
+    """The Qwen names users see, in this process.  The wrapper and every child launched here call the same function."""
+    # Append, don't prepend: tools/qwen/ must keep priority over tools/ for the copied helpers.
+    tools = str(ROOT / "tools")
+    if tools not in sys.path:
+        sys.path.append(tools)
+    import maya_quants
+    maya_quants.MODEL["qwen"] = "Qwen-3.8-Flash-Next"
+    maya_quants.SHOWN["qwen"] = "Qwen-3.8-Flash-Next"
+
+
 def main(argv: list[str]) -> int:
     if not argv:
         raise SystemExit("usage: qwen_patch.py <program> [args ...]")
@@ -57,7 +71,8 @@ def main(argv: list[str]) -> int:
 
     _add_to_path(QWEN_TOOLS)                      # strata_gguf, gguf_reader, strata_control, ...
     _add_to_path(program.parent)                  # the target's own directory, if elsewhere
-    _supply_missing_modules()
+    _supply_missing_modules()                     # fake _paths before tools/ joins sys.path
+    patch_quants()                                # every Qwen-launched child: names come from one definition
 
     sys.argv = [str(program), *argv[1:]]
     runpy.run_path(str(program), run_name="__main__")

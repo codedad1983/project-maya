@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -31,7 +32,7 @@ def load_wrapper():
     if "m" not in _WRAPPER_CACHE:
         import maya
         import maya_quants
-        for name in ("rename_programs", "fix_config_names", "set_up_qwen", "HF"):
+        for name in ("rename_programs", "fix_config_names", "set_up_qwen", "server_command", "HF"):
             _PATCHED_MAYA[name] = getattr(maya, name)
         for name in ("MODEL", "SHOWN"):
             _PATCHED_QUANTS[name] = getattr(maya_quants, name).copy()
@@ -345,6 +346,36 @@ class QwenToolDispatch(unittest.TestCase):
         for name in self.TOOLS:
             with self.subTest(tool=name):
                 self.assertNotIn(f'"tools" / "{name}"', src)
+
+
+class ServerChildQuants(unittest.TestCase):
+    """maya.py 的 server_command 被包装：子进程经 qwen_patch 注入 Qwen 的 maya_quants 名字。"""
+
+    def setUp(self):
+        self.m = load_wrapper()
+
+    def test_server_command_prepends_patch_without_touching_env(self):
+        upstream = (sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "maya")
+        with patch.object(self.m, "maya_server_command", return_value=(upstream, {"A": "1"}, {"label": "x"})) as orig:
+            cmd, env, info = self.m.server_command(Path("c.json"), SimpleNamespace())
+        orig.assert_called_once()
+        self.assertEqual(cmd, [sys.executable, str(ROOT / "qwen_patch.py"),
+                               str(ROOT / "serve" / "server.py"), "--engine", "maya"])
+        self.assertEqual(env, {"A": "1"})
+        self.assertEqual(info, {"label": "x"})
+
+    def test_patch_quants_sets_the_same_names_in_a_fresh_process(self):
+        d = Path(tempfile.mkdtemp(prefix="maya-qwen-quants-"))
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        probe = d / "probe.py"
+        probe.write_text("import sys\n"
+                         f"sys.path.insert(0, {str(ROOT / 'tools')!r})\n"
+                         "import maya_quants\n"
+                         "print(maya_quants.MODEL['qwen'], '|', maya_quants.SHOWN['qwen'])\n", encoding="utf-8")
+        out = subprocess.run([sys.executable, str(ROOT / "qwen_patch.py"), str(probe)],
+                             capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), "Qwen-3.8-Flash-Next | Qwen-3.8-Flash-Next")
 
 
 class ArtifactPlacement(unittest.TestCase):

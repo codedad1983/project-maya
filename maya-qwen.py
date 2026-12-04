@@ -63,14 +63,13 @@ def qwen_tool(name: str, *args: str) -> list[str]:
 
 import setup as S  # noqa: E402  (项目根 setup.py：S.UI / say / step / ok / warn / fail / run / ask / download)
 import maya  # noqa: E402  (项目根：仅用于末尾的 monkeypatch 赋值，方法调用一律走下方 from import)
-import maya_quants
+import qwen_patch  # noqa: E402  (项目根 runner：子进程里补 _paths / maya_quants)
 
 from setup import ask, fail, ok, say, step, warn  # noqa: E402  (S.UI 存在时 ask/choose 自动走 TUI 界面)
 from maya import (N, choose, keep_args, main, mem_gb, parse_env, read_json,  # noqa: E402
                   sha256_checked, sha256_ok, write_run_script)
 
-maya_quants.MODEL["qwen"] = "Qwen-3.8-Flash-Next"
-maya_quants.SHOWN["qwen"] = "Qwen-3.8-Flash-Next"
+qwen_patch.patch_quants()          # runner / 子进程共用同一个定义，界面名不会漂移
 
 # ============================================================ 模型清单（Strata setup.py v0.2.14 提取）
 # ---- 从 Strata setup.py v0.2.14 提取的 Qwen3.8-Flash-Next 清单 ----
@@ -869,10 +868,22 @@ def config_label(cfg: dict) -> str | None:
         return None
     return inst.get("family") + " · " + inst.get("qwen_quant")
 
+
+maya_server_command = maya.server_command
+
+
+def server_command(cfg_path: Path, a) -> tuple:
+    """上游的命令原样交给 qwen_patch：子进程加载 serve/server.py 之前先注入 maya_quants 的 Qwen 名字。
+    maya.py 自己在父进程覆盖不了子进程的模块，这条路径把补丁放到了真正 import maya_quants 的地方。"""
+    cmd, env, info = maya_server_command(cfg_path, a)
+    return [cmd[0], str(PATCH), *cmd[1:]], env, info
+
+
 # ============================================================ 直接覆盖
 maya.rename_programs = rename_programs
 maya.fix_config_names = fix_config_names
 maya.set_up_qwen = set_up_qwen
+maya.server_command = server_command
 
 maya.HF = f"{HF_ENDPOINT_DEFAULT}/{{repo}}/resolve/{{revision}}/{{path}}"
 
