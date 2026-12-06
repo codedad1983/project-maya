@@ -61,7 +61,6 @@ def qwen_tool(name: str, *args: str) -> list[str]:
     """一条经 qwen_patch.py 调 tools/qwen/<name> 的命令行（其余参数原样透传）。"""
     return [sys.executable, str(PATCH), name, *args]
 
-import setup
 import setup as S  # noqa: E402  (项目根 setup.py：S.UI / say / step / ok / warn / fail / run / ask / download)
 import maya  # noqa: E402  (项目根：仅用于末尾的 monkeypatch 赋值，方法调用一律走下方 from import)
 import qwen_patch  # noqa: E402  (项目根 runner：子进程里补 _paths / maya_quants)
@@ -77,7 +76,6 @@ maya_rename_programs = maya.rename_programs
 maya_fix_config_names = maya.fix_config_names
 maya_set_up_qwen = maya.set_up_qwen
 maya_server_command = maya.server_command
-setup_end_with_me = setup.end_with_me
 
 # ============================================================ 模型清单（Strata setup.py v0.2.14 提取）
 # ---- 从 Strata setup.py v0.2.14 提取的 Qwen3.8-Flash-Next 清单 ----
@@ -871,25 +869,17 @@ def fix_config_names(cfg: dict) -> bool:
     return False
 
 def server_command(cfg_path: Path, a) -> tuple:
-    """上游的命令原样交给 qwen_patch：子进程加载 serve/server.py 之前先注入 maya_quants 的 Qwen 名字。
-    maya.py 自己在父进程覆盖不了子进程的模块，这条路径把补丁放到了真正 import maya_quants 的地方。"""
+    """服务器命令改走 engine_patch：子进程里替换 StrataEngine，READY 后清理引擎 working set。
+    引擎补丁必须在子进程生效（父进程覆盖不到），engine_patch 复用 qwen_patch 的名字定义。"""
     cmd, env, info = maya_server_command(cfg_path, a)
-    return [cmd[0], str(PATCH), *cmd[1:]], env, info
+    return [cmd[0], str(ROOT / "engine_patch.py"), *cmd[1:]], env, info
 
-def end_with_me(proc) -> bool:
-    try:
-        from working_set_cleaner import clean
-        clean(proc.pid)
-    except Exception as exc:
-        warn(f"working set 清理失败: {exc}")
-    return setup_end_with_me(proc)
 
 # ============================================================ 直接覆盖
 maya.rename_programs = rename_programs
 maya.fix_config_names = fix_config_names
 maya.set_up_qwen = set_up_qwen
 maya.server_command = server_command
-setup.end_with_me = end_with_me
 
 
 maya.HF = f"{HF_ENDPOINT_DEFAULT}/{{repo}}/resolve/{{revision}}/{{path}}"

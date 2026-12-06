@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -363,7 +364,7 @@ class QwenToolDispatch(unittest.TestCase):
 
 
 class ServerChildQuants(unittest.TestCase):
-    """maya.py 的 server_command 被包装：子进程经 qwen_patch 注入 Qwen 的 maya_quants 名字。"""
+    """maya.py 的 server_command 被包装：子进程经 engine_patch 注入 StrataEngine 与 Qwen 名字。"""
 
     def setUp(self):
         self.m = load_wrapper()
@@ -373,7 +374,7 @@ class ServerChildQuants(unittest.TestCase):
         with patch.object(self.m, "maya_server_command", return_value=(upstream, {"A": "1"}, {"label": "x"})) as orig:
             cmd, env, info = self.m.server_command(Path("c.json"), SimpleNamespace())
         orig.assert_called_once()
-        self.assertEqual(cmd, [sys.executable, str(ROOT / "qwen_patch.py"),
+        self.assertEqual(cmd, [sys.executable, str(ROOT / "engine_patch.py"),
                                str(ROOT / "serve" / "server.py"), "--engine", "maya"])
         self.assertEqual(env, {"A": "1"})
         self.assertEqual(info, {"label": "x"})
@@ -488,6 +489,52 @@ class PackSourcesFormat(unittest.TestCase):
         rec = json.loads((self.pack / self.m.PACK_SOURCES).read_text(encoding="utf-8"))
         self.assertIsInstance(rec["files"], list)
         self.assertIsNone(self.m.maya.pack_stale(self.pack, [self.gguf]))
+
+
+class EnginePatch(unittest.TestCase):
+    """engine_patch 注入的 StrataEngine：READY 后 subprocess 调清理脚本，按 pid 去重。"""
+
+    def setUp(self):
+        self.run_calls = []
+        fake_run = lambda cmd, **kw: self.run_calls.append((cmd, kw)) or SimpleNamespace(returncode=0, stderr="")
+
+        # 这台机器没有 jinja2，serve.server 导不进来：用假模块顶替，只验证注入与清理逻辑
+        class FakeMayaEngine:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        fake_server = types.ModuleType("serve.server")
+        fake_server.StrataEngine = FakeMayaEngine
+        fake_server.main = lambda: 0
+
+        self._patcher = patch.dict(sys.modules, {"serve.server": fake_server})
+        self._patcher.start()
+        self.addCleanup(self._patcher.stop)
+        self._run_patcher = patch("subprocess.run", side_effect=fake_run)
+        self._run_patcher.start()
+        self.addCleanup(self._run_patcher.stop)
+
+    def test_clean_after_super_and_dedup_by_pid(self):
+        spec = importlib.util.spec_from_file_location("engine_patch_under_test", ROOT / "engine_patch.py")
+        ep = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ep)
+
+        self.assertIs(ep.server.StrataEngine, ep.StrataEngine)   # 注入生效
+        e = ep.StrataEngine.__new__(ep.StrataEngine)
+        pid = 4242
+        e.proc = SimpleNamespace(pid=pid)
+        ep.StrataEngine.__init__(e)
+        ep.StrataEngine.__init__(e)          # 同 pid 再进一次（reserve_short 递归）
+        self.assertEqual(len(self.run_calls), 1)
+        cmd, kw = self.run_calls[0]
+        self.assertEqual(cmd, [sys.executable, str(ROOT / "tools" / "working_set_clear.py"), str(pid)])
+        self.assertTrue(kw["capture_output"])
+        self.assertIn("timeout", kw)
+
+        e.proc = SimpleNamespace(pid=9999)   # restart 换了进程
+        ep.StrataEngine.__init__(e)
+        self.assertEqual(len(self.run_calls), 2)
+        self.assertEqual(self.run_calls[1][0], [sys.executable, str(ROOT / "tools" / "working_set_clear.py"), "9999"])
 
 
 if __name__ == "__main__":

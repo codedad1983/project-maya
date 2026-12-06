@@ -2,13 +2,13 @@
 """清理指定进程的驻留内存（Windows 工作集 / Linux RSS / macOS 常驻页）。
 
 公共 API：
-    from working_set_cleaner import clean
+    from working_set_clear import clean
     clean(pid)                          # 只执行清理，无返回值；不读取内存数据
 
 命令行用法：
-    python tools/working_set_cleaner.py 1234
-    python tools/working_set_cleaner.py maya-hy4.exe --all
-    python tools/working_set_cleaner.py 1234 --dry-run
+    python tools/working_set_clear.py 1234
+    python tools/working_set_clear.py maya-hy4.exe --all
+    python tools/working_set_clear.py 1234 --dry-run
 
 依赖：psutil（进程枚举、内存读数、文件映射列表）。
       POSIX 的 madvise / process_madvise 无第三方封装，用 ctypes 调 libc。
