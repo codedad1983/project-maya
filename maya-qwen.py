@@ -17,7 +17,7 @@
          逐文件 sha256 核验（GGUF 放 <models>/<家族+尺寸>/）；
        · pack：tools/qwen/iq_pack.py（--compat-bf16 按家族）+ expert-profile 拷贝，落在 <模型>/pack/；
        · MTP 草稿层：tools/qwen/mtp_fetch.py → mtp_pack.py → mtp_rt.py（离线不阻塞），
-         以上工具都经根目录 qwen_patch.py 补齐依赖后调用；
+         以上工具都经根目录 pack_patch.py 补齐依赖后调用；
          三段产物都在 <模型>/pack/mtp/（src/、mtp-q2_0.gguf、rt/），跟 pack 一起按档位隔离；
        · vision：mmproj 放 <models>/ 根与家族目录平级、跨家族共用（同 sha 的旧副本硬链接复用），
          配置写 "vision" 段（strata-vision 由下方 engine_exe/vision_exe 发现）；
@@ -53,12 +53,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
-PATCH = ROOT / "qwen_patch.py"          # 根目录 runner：先补 _paths，再转发到 tools/qwen 的工具
+PATCH = ROOT / "pack_patch.py"          # 根目录 runner：先补 _paths，再转发到 tools/qwen 的工具
 QWEN_TOOLS = ROOT / "tools" / "qwen"
 
 
 def qwen_tool(name: str, *args: str) -> list[str]:
-    """一条经 qwen_patch.py 调 tools/qwen/<name> 的命令行（其余参数原样透传）。"""
+    """一条经 pack_patch.py 调 tools/qwen/<name> 的命令行（其余参数原样透传）。"""
     return [sys.executable, str(PATCH), name, *args]
 
 import setup as S  # noqa: E402  (项目根 setup.py：S.UI / say / step / ok / warn / fail / run / ask / download)
@@ -69,8 +69,8 @@ from setup import ask, fail, ok, say, step, warn  # noqa: E402  (S.UI 存在时 
 from maya import (choose, keep_args, mem_gb, parse_env, read_json,  # noqa: E402
                   sha256_checked, sha256_ok, write_run_script)
 
-import qwen_patch  # noqa: E402  (项目根 runner：子进程里补 _paths / maya_quants)
-qwen_patch.patch_quants()          # runner / 子进程共用同一个定义，界面名不会漂移
+import pack_patch  # noqa: E402  (项目根 runner：子进程里补 _paths / maya_quants)
+pack_patch.patch_quants()          # runner / 子进程共用同一个定义，界面名不会漂移
 
 import download_patch  # noqa: E402  (项目根：复用它的 HF 镜像替换，本文件不再写死 maya.HF)
 download_patch.patch_endpoint()    # maya.HF 只在 download_patch 一处定义，HF_ENDPOINT 可覆盖
@@ -636,10 +636,10 @@ def read_pack_sources(pack: Path, files: list) -> dict | None:
 
 def qwen_pack(a, fam: dict, model: str, d: Path, files: list) -> Path:
     """pack：tools/qwen/iq_pack.py 建全部张量索引 + 小数权重 + 分词器（专家与 n-gram 表留在 GGUF 里原位读）；
-    经 qwen_patch.py 补齐依赖后调用。源文件与工具没变时跳过重建。unsloth/gyro 走 --compat-bf16（GSQ 系原生 BF16，不需要）。"""
+    经 pack_patch.py 补齐依赖后调用。源文件与工具没变时跳过重建。unsloth/gyro 走 --compat-bf16（GSQ 系原生 BF16，不需要）。"""
     step(7, "pack（引擎读模型文件用的索引）")
     pack = d / "pack"
-    tools = ("qwen_patch.py", "tools/qwen/iq_pack.py", "tools/qwen/strata_tokenizer.py", "tools/qwen/gguf_reader.py")
+    tools = ("pack_patch.py", "tools/qwen/iq_pack.py", "tools/qwen/strata_tokenizer.py", "tools/qwen/gguf_reader.py")
     hashes = [S.source_hash(tools)] if hasattr(S, "source_hash") else None
     if not getattr(a, "repack", False) and (pack / "index.txt").exists() and (pack / "dense.bin").exists() \
             and all((pack / f).exists() for f in PACK_FILES):
@@ -873,7 +873,7 @@ def fix_config_names(cfg: dict) -> bool:
 
 def server_command(cfg_path: Path, a) -> tuple:
     """服务器命令改走 engine_patch：子进程里替换 StrataEngine，READY 后清理引擎 working set。
-    引擎补丁必须在子进程生效（父进程覆盖不到），engine_patch 复用 qwen_patch 的名字定义。"""
+    引擎补丁必须在子进程生效（父进程覆盖不到），engine_patch 复用 pack_patch 的名字定义。"""
     cmd, env, info = maya_server_command(cfg_path, a)
     return [cmd[0], str(ROOT / "engine_patch.py"), *cmd[1:]], env, info
 

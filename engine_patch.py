@@ -3,7 +3,7 @@
     python engine_patch.py <serve/server.py> --engine maya --config <cfg> ...
 
 maya-qwen.py 的 server_command() 把命令改指向本文件。这里必须 import serve.server
-（而不是 qwen_patch 的 runpy.run_path）：runpy 会把 server.py 当 __main__ 重新执行一遍、
+（而不是 pack_patch 的 runpy.run_path）：runpy 会把 server.py 当 __main__ 重新执行一遍、
 重新定义 StrataEngine，注入的类就丢了。import 之后替换模块全局的 StrataEngine，再调
 server.main()——main() 里 8638 行构造引擎时拿到的就是这里定义的子类。
 
@@ -22,8 +22,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
-import qwen_patch  # noqa: E402  (复用它的路径补齐、_paths 桩、maya_quants 名字)
-qwen_patch.patch_quants()                    # 与 runner / 父进程同一份 Qwen 名字定义
+import pack_patch  # noqa: E402  (复用它的路径补齐、_paths 桩、maya_quants 名字)
+pack_patch.patch_quants()                    # 与 runner / 父进程同一份 Qwen 名字定义
 
 import serve.server as server                # noqa: E402  (不跑 __main__ 块，单纯拿到模块)
 
@@ -64,7 +64,7 @@ if __name__ == "__main__":
         if not program.is_file():
             program = ROOT / program
         program = program.resolve(strict=True)
-        qwen_patch._add_to_path(program.parent)  # server.py 在别处时，补它自己的目录
+        pack_patch._add_to_path(program.parent)  # server.py 在别处时，补它自己的目录
         sys.argv = [str(program), *argv[1:]]      # server.main() 的 argparse 参数原样透传
         sys.exit(server.main())
     except KeyboardInterrupt:

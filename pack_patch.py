@@ -1,14 +1,14 @@
 """Run a helper (or the dashboard server) with the modules it expects supplied in-process.
 
-    python qwen_patch.py <program> [args ...]
+    python pack_patch.py <program> [args ...]
 
 The helpers under tools/qwen/ were copied out of tools/, where _paths.py lives.  This runner supplies the missing sibling
 modules first, then hands every remaining argument to <program> unchanged, so the same helper runs either way:
 
-    python qwen_patch.py iq_pack.py --gguf <model>.gguf --out <pack>
-    python qwen_patch.py mtp_fetch.py inventory --out DIR
-    python qwen_patch.py mtp_pack.py --src DIR --experts q2_0 --out mtp.gguf
-    python qwen_patch.py mtp_rt.py --gguf mtp.gguf --out rt
+    python pack_patch.py iq_pack.py --gguf <model>.gguf --out <pack>
+    python pack_patch.py mtp_fetch.py inventory --out DIR
+    python pack_patch.py mtp_pack.py --src DIR --experts q2_0 --out mtp.gguf
+    python pack_patch.py mtp_rt.py --gguf mtp.gguf --out rt
 
 A program name without a directory is looked up in tools/qwen/; an absolute path is used as-is.
 
@@ -70,7 +70,7 @@ if __name__ == "__main__":
     try:
         argv = sys.argv[1:]
         if not argv:
-            raise SystemExit("usage: qwen_patch.py <program> [args ...]")
+            raise SystemExit("usage: pack_patch.py <program> [args ...]")
 
         program = Path(argv[0])
         if not program.is_file():

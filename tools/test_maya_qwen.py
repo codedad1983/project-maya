@@ -340,7 +340,7 @@ class RunScriptRepoint(unittest.TestCase):
 
 
 class QwenToolDispatch(unittest.TestCase):
-    """外部工具一律经根目录 qwen_patch.py 转发到 tools/qwen/ 下的同名程序。"""
+    """外部工具一律经根目录 pack_patch.py 转发到 tools/qwen/ 下的同名程序。"""
 
     TOOLS = ("iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py")
 
@@ -352,7 +352,7 @@ class QwenToolDispatch(unittest.TestCase):
             with self.subTest(tool=name):
                 argv = self.m.qwen_tool(name, "--out", "x")
                 self.assertEqual(argv[0], sys.executable)
-                self.assertEqual(argv[1], str(ROOT / "qwen_patch.py"))
+                self.assertEqual(argv[1], str(ROOT / "pack_patch.py"))
                 self.assertEqual(argv[2:], [name, "--out", "x"])
                 self.assertTrue((ROOT / "tools" / "qwen" / name).is_file())
 
@@ -387,7 +387,7 @@ class ServerChildQuants(unittest.TestCase):
                          f"sys.path.insert(0, {str(ROOT / 'tools')!r})\n"
                          "import maya_quants\n"
                          "print(maya_quants.MODEL['qwen'], '|', maya_quants.SHOWN['qwen'])\n", encoding="utf-8")
-        out = subprocess.run([sys.executable, str(ROOT / "qwen_patch.py"), str(probe)],
+        out = subprocess.run([sys.executable, str(ROOT / "pack_patch.py"), str(probe)],
                              capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.strip(), "Qwen-3.8-Flash-Next | Qwen-3.8-Flash-Next")
