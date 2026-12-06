@@ -63,14 +63,17 @@ def qwen_tool(name: str, *args: str) -> list[str]:
 
 import setup as S  # noqa: E402  (项目根 setup.py：S.UI / say / step / ok / warn / fail / run / ask / download)
 import maya  # noqa: E402  (项目根：仅用于末尾的 monkeypatch 赋值，方法调用一律走下方 from import)
-import qwen_patch  # noqa: E402  (项目根 runner：子进程里补 _paths / maya_quants)
 import maya_names as N
 
 from setup import ask, fail, ok, say, step, warn  # noqa: E402  (S.UI 存在时 ask/choose 自动走 TUI 界面)
 from maya import (choose, keep_args, mem_gb, parse_env, read_json,  # noqa: E402
                   sha256_checked, sha256_ok, write_run_script)
 
+import qwen_patch  # noqa: E402  (项目根 runner：子进程里补 _paths / maya_quants)
 qwen_patch.patch_quants()          # runner / 子进程共用同一个定义，界面名不会漂移
+
+import download_patch  # noqa: E402  (项目根：复用它的 HF 镜像替换，本文件不再写死 maya.HF)
+download_patch.patch_endpoint()    # maya.HF 只在 download_patch 一处定义，HF_ENDPOINT 可覆盖
 
 maya_rename_programs = maya.rename_programs
 maya_fix_config_names = maya.fix_config_names
@@ -882,7 +885,6 @@ maya.set_up_qwen = set_up_qwen
 maya.server_command = server_command
 
 
-maya.HF = f"{HF_ENDPOINT_DEFAULT}/{{repo}}/resolve/{{revision}}/{{path}}"
 maya.QWEN = "Qwen-3.8-Flash-Next"
 
 if __name__ == "__main__":

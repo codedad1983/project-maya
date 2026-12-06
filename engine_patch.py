@@ -55,21 +55,18 @@ class StrataEngine(server.StrataEngine):
 server.StrataEngine = StrataEngine
 
 
-def main(argv: list[str]) -> int:
-    if not argv:
-        raise SystemExit("usage: engine_patch.py <serve/server.py> [args ...]")
-    program = Path(argv[0])
-    if not program.is_file():
-        program = ROOT / program
-    program = program.resolve(strict=True)
-    qwen_patch._add_to_path(program.parent)  # server.py 在别处时，补它自己的目录
-    sys.argv = [str(program), *argv[1:]]      # server.main() 的 argparse 参数原样透传
-    return server.main()
-
-
 if __name__ == "__main__":
     try:
-        sys.exit(main(sys.argv[1:]))
+        argv = sys.argv[1:]
+        if not argv:
+            raise SystemExit("usage: engine_patch.py <serve/server.py> [args ...]")
+        program = Path(argv[0])
+        if not program.is_file():
+            program = ROOT / program
+        program = program.resolve(strict=True)
+        qwen_patch._add_to_path(program.parent)  # server.py 在别处时，补它自己的目录
+        sys.argv = [str(program), *argv[1:]]      # server.main() 的 argparse 参数原样透传
+        sys.exit(server.main())
     except KeyboardInterrupt:
         print("\nstopped.")
         sys.exit(1)

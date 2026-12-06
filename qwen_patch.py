@@ -66,28 +66,25 @@ def patch_quants() -> None:
     maya_quants.SHOWN["qwen"] = "Qwen-3.8-Flash-Next"
 
 
-def main(argv: list[str]) -> int:
-    if not argv:
-        raise SystemExit("usage: qwen_patch.py <program> [args ...]")
-
-    program = Path(argv[0])
-    if not program.is_file():
-        program = QWEN_TOOLS / program
-    program = program.resolve(strict=True)
-
-    _add_to_path(QWEN_TOOLS)                      # strata_gguf, gguf_reader, strata_control, ...
-    _add_to_path(program.parent)                  # the target's own directory, if elsewhere
-    _supply_missing_modules()                     # fake _paths before tools/ joins sys.path
-    patch_quants()                                # every Qwen-launched child: names come from one definition
-
-    sys.argv = [str(program), *argv[1:]]
-    runpy.run_path(str(program), run_name="__main__")
-    return 0
-
-
 if __name__ == "__main__":
     try:
-        sys.exit(main(sys.argv[1:]))
+        argv = sys.argv[1:]
+        if not argv:
+            raise SystemExit("usage: qwen_patch.py <program> [args ...]")
+
+        program = Path(argv[0])
+        if not program.is_file():
+            program = QWEN_TOOLS / program
+        program = program.resolve(strict=True)
+
+        _add_to_path(QWEN_TOOLS)                  # strata_gguf, gguf_reader, strata_control, ...
+        _add_to_path(program.parent)              # the target's own directory, if elsewhere
+        _supply_missing_modules()                 # fake _paths before tools/ joins sys.path
+        patch_quants()                            # every Qwen-launched child: names come from one definition
+
+        sys.argv = [str(program), *argv[1:]]
+        runpy.run_path(str(program), run_name="__main__")
+        sys.exit(0)
     except KeyboardInterrupt:
         print("\nstopped.")
         sys.exit(1)
