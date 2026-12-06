@@ -364,7 +364,7 @@ class QwenToolDispatch(unittest.TestCase):
 
 
 class ServerChildQuants(unittest.TestCase):
-    """maya.py 的 server_command 被包装：子进程经 engine_patch 注入 StrataEngine 与 Qwen 名字。"""
+    """maya.py 的 server_command 被包装：子进程经 engine_launcher 注入 StrataEngine 与 Qwen 名字。"""
 
     def setUp(self):
         self.m = load_wrapper()
@@ -374,10 +374,19 @@ class ServerChildQuants(unittest.TestCase):
         with patch.object(self.m, "maya_server_command", return_value=(upstream, {"A": "1"}, {"label": "x"})) as orig:
             cmd, env, info = self.m.server_command(Path("c.json"), SimpleNamespace())
         orig.assert_called_once()
-        self.assertEqual(cmd, [sys.executable, str(ROOT / "engine_patch.py"),
+        self.assertEqual(cmd, [sys.executable, str(ROOT / "engine_launcher.py"),
                                str(ROOT / "serve" / "server.py"), "--engine", "maya"])
         self.assertEqual(env, {"A": "1"})
         self.assertEqual(info, {"label": "x"})
+
+    def test_patch_quants_lives_in_wrapper_not_pack_patch(self):
+        src = (ROOT / "pack_patch.py").read_text(encoding="utf-8")
+        self.assertNotIn("patch_quants", src)       # pack_patch 只补路径、转发工具，不改名
+        wrapper = (ROOT / "maya-qwen.py").read_text(encoding="utf-8")
+        self.assertIn('maya_quants.MODEL["qwen"]', wrapper)   # 改名定义在入口 wrapper
+        self.assertIn('maya_quants.SHOWN["qwen"]', wrapper)
+        launcher = (ROOT / "engine_launcher.py").read_text(encoding="utf-8")
+        self.assertNotIn("engine_patch", launcher)  # 不再引用已删除的 engine_patch
 
     def test_patch_quants_sets_the_same_names_in_a_fresh_process(self):
         d = Path(tempfile.mkdtemp(prefix="maya-qwen-quants-"))
@@ -386,11 +395,18 @@ class ServerChildQuants(unittest.TestCase):
         probe.write_text("import sys\n"
                          f"sys.path.insert(0, {str(ROOT / 'tools')!r})\n"
                          "import maya_quants\n"
+                         "maya_quants.MODEL['qwen'] = 'Qwen-3.8-Flash-Next'\n"
+                         "maya_quants.SHOWN['qwen'] = 'Qwen-3.8-Flash-Next'\n"
                          "print(maya_quants.MODEL['qwen'], '|', maya_quants.SHOWN['qwen'])\n", encoding="utf-8")
-        out = subprocess.run([sys.executable, str(ROOT / "pack_patch.py"), str(probe)],
-                             capture_output=True, text=True, cwd=ROOT)
+        out = subprocess.run([sys.executable, str(probe)], capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.strip(), "Qwen-3.8-Flash-Next | Qwen-3.8-Flash-Next")
+
+    def test_wrapper_renames_quants_in_parent_process(self):
+        import maya_quants
+        self.m = load_wrapper()                    # 加载即执行父进程改名
+        self.assertEqual(maya_quants.MODEL["qwen"], "Qwen-3.8-Flash-Next")
+        self.assertEqual(maya_quants.SHOWN["qwen"], "Qwen-3.8-Flash-Next")
 
 
 class ArtifactPlacement(unittest.TestCase):
@@ -492,7 +508,7 @@ class PackSourcesFormat(unittest.TestCase):
 
 
 class EnginePatch(unittest.TestCase):
-    """engine_patch 注入的 StrataEngine：READY 后 subprocess 调清理脚本，按 pid 去重。"""
+    """engine_launcher 注入的 StrataEngine：READY 后 subprocess 调清理脚本，按 pid 去重。"""
 
     def setUp(self):
         self.run_calls = []
@@ -514,8 +530,29 @@ class EnginePatch(unittest.TestCase):
         self._run_patcher.start()
         self.addCleanup(self._run_patcher.stop)
 
+        # engine_launcher 顶层会加载 maya-qwen.py 改名；测试里 load_wrapper 已完成改名，
+        # 用 no-op loader 顶掉那次加载，避免重复 monkeypatch maya 函数污染后续测试
+        class _NoopLoader:
+            def create_module(self, spec):
+                return None
+
+            def exec_module(self, module):
+                pass
+
+        real_spec = importlib.util.spec_from_file_location
+
+        def spec_without_wrapper(name, location, *a, **kw):
+            result = real_spec(name, location, *a, **kw)
+            if str(location).endswith("maya-qwen.py"):
+                result.loader = _NoopLoader()
+            return result
+
+        self._spec_patcher = patch("importlib.util.spec_from_file_location", side_effect=spec_without_wrapper)
+        self._spec_patcher.start()
+        self.addCleanup(self._spec_patcher.stop)
+
     def test_clean_after_super_and_dedup_by_pid(self):
-        spec = importlib.util.spec_from_file_location("engine_patch_under_test", ROOT / "engine_patch.py")
+        spec = importlib.util.spec_from_file_location("engine_launcher_under_test", ROOT / "engine_launcher.py")
         ep = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(ep)
 

@@ -1,11 +1,15 @@
 """Qwen 旁路的服务器执行入口：先替换 StrataEngine，再运行 serve/server.py。
 
-    python engine_patch.py <serve/server.py> --engine maya --config <cfg> ...
+    python engine_launcher.py <serve/server.py> --engine maya --config <cfg> ...
 
 maya-qwen.py 的 server_command() 把命令改指向本文件。这里必须 import serve.server
 （而不是 pack_patch 的 runpy.run_path）：runpy 会把 server.py 当 __main__ 重新执行一遍、
 重新定义 StrataEngine，注入的类就丢了。import 之后替换模块全局的 StrataEngine，再调
 server.main()——main() 里 8638 行构造引擎时拿到的就是这里定义的子类。
+
+Qwen 显示名（maya_quants.MODEL/SHOWN）由加载 maya-qwen.py 时改名：它在 import serve.server
+之前执行，serve.py 顶层 import maya_quants，晚于它改就影响不到 dashboard 的界面名。
+pack_patch 只负责补路径和转发工具，不再持有 patch_quants。
 
 自定义引擎在 __init__ 里调 super()（阻塞到引擎输出 READY = 模型加载完成），随后用
 subprocess 起 tools/working_set_clear.py 清理引擎进程的 working set——独立进程，不把
@@ -22,8 +26,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
-import pack_patch  # noqa: E402  (复用它的路径补齐、_paths 桩、maya_quants 名字)
-pack_patch.patch_quants()                    # 与 runner / 父进程同一份 Qwen 名字定义
+import importlib.util
+
+# maya-qwen.py 文件名带连字符，不能写成 import 语句：按路径加载，让它在子进程里先完成 Qwen 改名
+_spec = importlib.util.spec_from_file_location("maya_qwen", ROOT / "maya-qwen.py")
+_maya_qwen = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_maya_qwen)
 
 import serve.server as server                # noqa: E402  (不跑 __main__ 块，单纯拿到模块)
 
@@ -59,12 +67,11 @@ if __name__ == "__main__":
     try:
         argv = sys.argv[1:]
         if not argv:
-            raise SystemExit("usage: engine_patch.py <serve/server.py> [args ...]")
+            raise SystemExit("usage: engine_launcher.py <serve/server.py> [args ...]")
         program = Path(argv[0])
         if not program.is_file():
             program = ROOT / program
         program = program.resolve(strict=True)
-        pack_patch._add_to_path(program.parent)  # server.py 在别处时，补它自己的目录
         sys.argv = [str(program), *argv[1:]]      # server.main() 的 argparse 参数原样透传
         sys.exit(server.main())
     except KeyboardInterrupt:

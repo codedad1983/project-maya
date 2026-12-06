@@ -12,9 +12,8 @@ modules first, then hands every remaining argument to <program> unchanged, so th
 
 A program name without a directory is looked up in tools/qwen/; an absolute path is used as-is.
 
-maya-qwen.py also wraps the dashboard server's command with this runner: every child started here gets the same
-maya_quants names as the wrapper process before serve/server.py imports them (maya.py's own process cannot change a
-child's modules).  No flag is needed — anything launched through this runner is a Qwen context.
+This runner only supplies paths and sibling modules.  The Qwen display names (maya_quants) are handled by
+maya-qwen.py (loaded by engine_launcher.py in the dashboard-server child); the pack helpers do not need them.
 """
 from __future__ import annotations
 
@@ -55,17 +54,6 @@ def _config_label(cfg: dict) -> str | None:
         return None
     return inst.get("family") + " · " + inst.get("qwen_quant")
 
-def patch_quants() -> None:
-    """The Qwen names users see, in this process.  The wrapper and every child launched here call the same function."""
-    # Append, don't prepend: tools/qwen/ must keep priority over tools/ for the copied helpers.
-    tools = str(ROOT / "tools")
-    if tools not in sys.path:
-        sys.path.append(tools)
-    import maya_quants
-    maya_quants.MODEL["qwen"] = "Qwen-3.8-Flash-Next"
-    maya_quants.SHOWN["qwen"] = "Qwen-3.8-Flash-Next"
-
-
 if __name__ == "__main__":
     try:
         argv = sys.argv[1:]
@@ -80,7 +68,6 @@ if __name__ == "__main__":
         _add_to_path(QWEN_TOOLS)                  # strata_gguf, gguf_reader, strata_control, ...
         _add_to_path(program.parent)              # the target's own directory, if elsewhere
         _supply_missing_modules()                 # fake _paths before tools/ joins sys.path
-        patch_quants()                            # every Qwen-launched child: names come from one definition
 
         sys.argv = [str(program), *argv[1:]]
         runpy.run_path(str(program), run_name="__main__")

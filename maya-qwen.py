@@ -69,9 +69,6 @@ from setup import ask, fail, ok, say, step, warn  # noqa: E402  (S.UI 存在时 
 from maya import (choose, keep_args, mem_gb, parse_env, read_json,  # noqa: E402
                   sha256_checked, sha256_ok, write_run_script)
 
-import pack_patch  # noqa: E402  (项目根 runner：子进程里补 _paths / maya_quants)
-pack_patch.patch_quants()          # runner / 子进程共用同一个定义，界面名不会漂移
-
 import download_patch  # noqa: E402  (项目根：复用它的 HF 镜像替换，本文件不再写死 maya.HF)
 download_patch.patch_endpoint()    # maya.HF 只在 download_patch 一处定义，HF_ENDPOINT 可覆盖
 
@@ -872,10 +869,10 @@ def fix_config_names(cfg: dict) -> bool:
     return False
 
 def server_command(cfg_path: Path, a) -> tuple:
-    """服务器命令改走 engine_patch：子进程里替换 StrataEngine，READY 后清理引擎 working set。
-    引擎补丁必须在子进程生效（父进程覆盖不到），engine_patch 复用 pack_patch 的名字定义。"""
+    """服务器命令改走 engine_launcher：子进程里替换 StrataEngine，READY 后清理引擎 working set。
+    引擎补丁在 engine_launcher 里生效（父进程覆盖不到子进程）；Qwen 显示名由加载本文件时改名。"""
     cmd, env, info = maya_server_command(cfg_path, a)
-    return [cmd[0], str(ROOT / "engine_patch.py"), *cmd[1:]], env, info
+    return [cmd[0], str(ROOT / "engine_launcher.py"), *cmd[1:]], env, info
 
 
 # ============================================================ 直接覆盖
@@ -884,8 +881,10 @@ maya.fix_config_names = fix_config_names
 maya.set_up_qwen = set_up_qwen
 maya.server_command = server_command
 
-
 maya.QWEN = "Qwen-3.8-Flash-Next"
+import maya_quants
+maya_quants.MODEL["qwen"] = "Qwen-3.8-Flash-Next"
+maya_quants.SHOWN["qwen"] = "Qwen-3.8-Flash-Next"
 
 if __name__ == "__main__":
     try:
