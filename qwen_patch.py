@@ -48,6 +48,12 @@ def _supply_missing_modules() -> None:
     paths.gguf_lib = gguf_lib
     sys.modules["_paths"] = paths
 
+def _config_label(cfg: dict) -> str | None:
+    """用于替换界面上的模型信息显示。当前暂不启用，但需保留。"""
+    inst = cfg.get("installer")
+    if not isinstance(inst, dict):
+        return None
+    return inst.get("family") + " · " + inst.get("qwen_quant")
 
 def patch_quants() -> None:
     """The Qwen names users see, in this process.  The wrapper and every child launched here call the same function."""

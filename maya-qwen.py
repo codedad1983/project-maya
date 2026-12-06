@@ -61,15 +61,23 @@ def qwen_tool(name: str, *args: str) -> list[str]:
     """一条经 qwen_patch.py 调 tools/qwen/<name> 的命令行（其余参数原样透传）。"""
     return [sys.executable, str(PATCH), name, *args]
 
+import setup
 import setup as S  # noqa: E402  (项目根 setup.py：S.UI / say / step / ok / warn / fail / run / ask / download)
 import maya  # noqa: E402  (项目根：仅用于末尾的 monkeypatch 赋值，方法调用一律走下方 from import)
 import qwen_patch  # noqa: E402  (项目根 runner：子进程里补 _paths / maya_quants)
+import maya_names as N
 
 from setup import ask, fail, ok, say, step, warn  # noqa: E402  (S.UI 存在时 ask/choose 自动走 TUI 界面)
-from maya import (N, choose, keep_args, main, mem_gb, parse_env, read_json,  # noqa: E402
+from maya import (choose, keep_args, mem_gb, parse_env, read_json,  # noqa: E402
                   sha256_checked, sha256_ok, write_run_script)
 
 qwen_patch.patch_quants()          # runner / 子进程共用同一个定义，界面名不会漂移
+
+maya_rename_programs = maya.rename_programs
+maya_fix_config_names = maya.fix_config_names
+maya_set_up_qwen = maya.set_up_qwen
+maya_server_command = maya.server_command
+setup_end_with_me = setup.end_with_me
 
 # ============================================================ 模型清单（Strata setup.py v0.2.14 提取）
 # ---- 从 Strata setup.py v0.2.14 提取的 Qwen3.8-Flash-Next 清单 ----
@@ -854,26 +862,13 @@ def repoint_run_script(cfg_path: Path) -> str | None:
         return f"{name} 改为通过 maya-qwen.py 启动（保住 strata 引擎路径）"
     return None
 
-
 def rename_programs(*args, **kwargs) -> None:
     """maya.rename_programs 的空实现：不把 strata(.exe) 改名成 maya(.exe)。"""
     return None
 
-
 def fix_config_names(cfg: dict) -> bool:
     """maya.fix_config_names 的空实现：不把配置里的 strata 路径改成 maya。返回 False = 没改过。"""
     return False
-
-def config_label(cfg: dict) -> str | None:
-    """用于替换界面上的模型信息显示。当前暂不启用，但需保留。"""
-    inst = cfg.get("installer")
-    if not isinstance(inst, dict):
-        return None
-    return inst.get("family") + " · " + inst.get("qwen_quant")
-
-
-maya_server_command = maya.server_command
-
 
 def server_command(cfg_path: Path, a) -> tuple:
     """上游的命令原样交给 qwen_patch：子进程加载 serve/server.py 之前先注入 maya_quants 的 Qwen 名字。
@@ -881,18 +876,28 @@ def server_command(cfg_path: Path, a) -> tuple:
     cmd, env, info = maya_server_command(cfg_path, a)
     return [cmd[0], str(PATCH), *cmd[1:]], env, info
 
+def end_with_me(proc) -> bool:
+    try:
+        from working_set_cleaner import clean
+        clean(proc.pid)
+    except Exception as exc:
+        warn(f"working set 清理失败: {exc}")
+    return setup_end_with_me(proc)
 
 # ============================================================ 直接覆盖
 maya.rename_programs = rename_programs
 maya.fix_config_names = fix_config_names
 maya.set_up_qwen = set_up_qwen
 maya.server_command = server_command
+setup.end_with_me = end_with_me
+
 
 maya.HF = f"{HF_ENDPOINT_DEFAULT}/{{repo}}/resolve/{{revision}}/{{path}}"
+maya.QWEN = "Qwen-3.8-Flash-Next"
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        sys.exit(maya.main())
     except KeyboardInterrupt:
         say("\nstopped.")
         sys.exit(1)
