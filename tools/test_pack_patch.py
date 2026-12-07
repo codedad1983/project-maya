@@ -21,7 +21,6 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
-PROGRAM_NAME = "qwen_tool_under_patch"
 TOOLS = ("iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py")
 
 
@@ -48,8 +47,8 @@ class ExecEntry(unittest.TestCase):
         real_exec = builtins.exec
 
         def capture_exec(code, g=None, l=None, *a, **kw):
-            if isinstance(g, dict) and g.get("__name__") == PROGRAM_NAME:
-                captured["ns"] = g
+            if isinstance(g, dict) and g.get("__file__") == str(self.fake):
+                captured["ns"] = g                      # 按被加载文件辨认，不依赖入口用的 __name__
             return real_exec(code, g, l, *a, **kw)
 
         out = io.StringIO()
@@ -65,7 +64,7 @@ class ExecEntry(unittest.TestCase):
     def test_program_is_execd_and_main_called(self):
         out, ns = self.run_entry(["--out", "x"])
         self.assertIn("ARGV=['--out', 'x']", out)          # 参数 1 被消费，其余原样透传
-        self.assertIn("NAME='qwen_tool_under_patch'", out)  # 没触发目标自己的 __main__ 块
+        self.assertIn("NAME=''", out)                       # 非 __main__，没触发目标自己的 __main__ 块
         self.assertIn("FILE=" + str(self.fake), out)
         self.assertTrue(callable(ns["main"]))
         self.assertEqual(ns["VALUE"], "original")
@@ -73,7 +72,7 @@ class ExecEntry(unittest.TestCase):
     def test_exec_namespace_is_the_programs_real_globals(self):
         _, ns = self.run_entry([])
         self.assertIs(ns["main"].__globals__, ns)          # runpy.run_path 返回的是副本，exec 不是
-        self.assertNotIn(PROGRAM_NAME, sys.modules)        # 不注册进 sys.modules
+        self.assertNotIn("fake_tool", sys.modules)         # 不注册进 sys.modules
 
     def test_source_uses_exec_not_runpy(self):
         src = (ROOT / "pack_patch.py").read_text(encoding="utf-8")
