@@ -1,4 +1,4 @@
-"""Run a helper (or the dashboard server) with the modules it expects supplied in-process.
+"""Run a helper with the modules it expects supplied in-process, via exec + main().
 
     python pack_patch.py <program> [args ...]
 
@@ -12,13 +12,17 @@ modules first, then hands every remaining argument to <program> unchanged, so th
 
 A program name without a directory is looked up in tools/qwen/; an absolute path is used as-is.
 
+Like download_patch.py, the program is exec'd into its own namespace and that namespace's main() is called here.  The
+name is deliberately not "__main__": each helper's own `if __name__ == "__main__"` block would otherwise run as well.
+Because the namespace is the functions' real globals, assignments made here are visible to every function in the
+program; it is not registered in sys.modules, so imported modules are untouched.
+
 This runner only supplies paths and sibling modules.  The Qwen display names (maya_quants) are handled by
-maya-qwen.py (loaded by engine_launcher.py in the dashboard-server child); the pack helpers do not need them.
+maya-qwen.py (loaded by engine_launch.py in the dashboard-server child); the pack helpers do not need them.
 """
 from __future__ import annotations
 
 import importlib.util
-import runpy
 import sys
 import types
 from pathlib import Path
@@ -47,12 +51,6 @@ def _supply_missing_modules() -> None:
     paths.gguf_lib = gguf_lib
     sys.modules["_paths"] = paths
 
-def _config_label(cfg: dict) -> str | None:
-    """用于替换界面上的模型信息显示。当前暂不启用，但需保留。"""
-    inst = cfg.get("installer")
-    if not isinstance(inst, dict):
-        return None
-    return inst.get("family") + " · " + inst.get("qwen_quant")
 
 if __name__ == "__main__":
     try:
@@ -69,9 +67,10 @@ if __name__ == "__main__":
         _add_to_path(program.parent)              # the target's own directory, if elsewhere
         _supply_missing_modules()                 # fake _paths before tools/ joins sys.path
 
-        sys.argv = [str(program), *argv[1:]]
-        runpy.run_path(str(program), run_name="__main__")
-        sys.exit(0)
+        sys.argv = [str(program), *argv[1:]]      # argparse in main() reads sys.argv[1:]
+        ns = {"__file__": str(program), "__name__": "", "__builtins__": __builtins__}
+        exec(compile(program.read_text(encoding="utf-8"), str(program), "exec"), ns)
+        sys.exit(ns["main"]())
     except KeyboardInterrupt:
         print("\nstopped.")
         sys.exit(1)

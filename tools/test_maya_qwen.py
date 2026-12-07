@@ -364,7 +364,7 @@ class QwenToolDispatch(unittest.TestCase):
 
 
 class ServerChildQuants(unittest.TestCase):
-    """maya.py 的 server_command 被包装：子进程经 engine_launcher 注入 StrataEngine 与 Qwen 名字。"""
+    """maya.py 的 server_command 被包装：子进程经 engine_launch 注入 StrataEngine 与 Qwen 名字。"""
 
     def setUp(self):
         self.m = load_wrapper()
@@ -374,7 +374,7 @@ class ServerChildQuants(unittest.TestCase):
         with patch.object(self.m, "maya_server_command", return_value=(upstream, {"A": "1"}, {"label": "x"})) as orig:
             cmd, env, info = self.m.server_command(Path("c.json"), SimpleNamespace())
         orig.assert_called_once()
-        self.assertEqual(cmd, [sys.executable, str(ROOT / "engine_launcher.py"),
+        self.assertEqual(cmd, [sys.executable, str(ROOT / "engine_launch.py"),
                                str(ROOT / "serve" / "server.py"), "--engine", "maya"])
         self.assertEqual(env, {"A": "1"})
         self.assertEqual(info, {"label": "x"})
@@ -385,7 +385,7 @@ class ServerChildQuants(unittest.TestCase):
         wrapper = (ROOT / "maya-qwen.py").read_text(encoding="utf-8")
         self.assertIn('maya_quants.MODEL["qwen"]', wrapper)   # 改名定义在入口 wrapper
         self.assertIn('maya_quants.SHOWN["qwen"]', wrapper)
-        launcher = (ROOT / "engine_launcher.py").read_text(encoding="utf-8")
+        launcher = (ROOT / "engine_launch.py").read_text(encoding="utf-8")
         self.assertNotIn("engine_patch", launcher)  # 不再引用已删除的 engine_patch
 
     def test_patch_quants_sets_the_same_names_in_a_fresh_process(self):
@@ -508,7 +508,7 @@ class PackSourcesFormat(unittest.TestCase):
 
 
 class EnginePatch(unittest.TestCase):
-    """engine_launcher 注入的 StrataEngine：READY 后 subprocess 调清理脚本，按 pid 去重。"""
+    """engine_launch 注入的 StrataEngine：READY 后 subprocess 调清理脚本，按 pid 去重。"""
 
     def setUp(self):
         self.run_calls = []
@@ -530,7 +530,7 @@ class EnginePatch(unittest.TestCase):
         self._run_patcher.start()
         self.addCleanup(self._run_patcher.stop)
 
-        # engine_launcher 顶层会加载 maya-qwen.py 改名；测试里 load_wrapper 已完成改名，
+        # engine_launch 顶层会加载 maya-qwen.py 改名；测试里 load_wrapper 已完成改名，
         # 用 no-op loader 顶掉那次加载，避免重复 monkeypatch maya 函数污染后续测试
         class _NoopLoader:
             def create_module(self, spec):
@@ -552,7 +552,7 @@ class EnginePatch(unittest.TestCase):
         self.addCleanup(self._spec_patcher.stop)
 
     def test_clean_after_super_and_dedup_by_pid(self):
-        spec = importlib.util.spec_from_file_location("engine_launcher_under_test", ROOT / "engine_launcher.py")
+        spec = importlib.util.spec_from_file_location("engine_launch_under_test", ROOT / "engine_launch.py")
         ep = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(ep)
 

@@ -869,10 +869,10 @@ def fix_config_names(cfg: dict) -> bool:
     return False
 
 def server_command(cfg_path: Path, a) -> tuple:
-    """服务器命令改走 engine_launcher：子进程里替换 StrataEngine，READY 后清理引擎 working set。
-    引擎补丁在 engine_launcher 里生效（父进程覆盖不到子进程）；Qwen 显示名由加载本文件时改名。"""
+    """服务器命令改走 engine_launch：子进程里替换 StrataEngine，READY 后清理引擎 working set。
+    引擎补丁在 engine_launch 里生效（父进程覆盖不到子进程）；Qwen 显示名由加载本文件时改名。"""
     cmd, env, info = maya_server_command(cfg_path, a)
-    return [cmd[0], str(ROOT / "engine_launcher.py"), *cmd[1:]], env, info
+    return [cmd[0], str(ROOT / "engine_launch.py"), *cmd[1:]], env, info
 
 
 # ============================================================ 直接覆盖

@@ -1,10 +1,10 @@
 """Qwen 旁路的服务器执行入口：先替换 StrataEngine，再运行 serve/server.py。
 
-    python engine_launcher.py <serve/server.py> --engine maya --config <cfg> ...
+    python engine_launch.py <serve/server.py> --engine maya --config <cfg> ...
 
 maya-qwen.py 的 server_command() 把命令改指向本文件。这里必须 import serve.server
-（而不是 pack_patch 的 runpy.run_path）：runpy 会把 server.py 当 __main__ 重新执行一遍、
-重新定义 StrataEngine，注入的类就丢了。import 之后替换模块全局的 StrataEngine，再调
+（而不是 pack_patch 的 exec 入口）：exec 会把 server.py 加载进独立命名空间、重新定义
+StrataEngine，注入的类就丢了。import 之后替换模块全局的 StrataEngine，再调
 server.main()——main() 里 8638 行构造引擎时拿到的就是这里定义的子类。
 
 Qwen 显示名（maya_quants.MODEL/SHOWN）由加载 maya-qwen.py 时改名：它在 import serve.server
@@ -67,7 +67,7 @@ if __name__ == "__main__":
     try:
         argv = sys.argv[1:]
         if not argv:
-            raise SystemExit("usage: engine_launcher.py <serve/server.py> [args ...]")
+            raise SystemExit("usage: engine_launch.py <serve/server.py> [args ...]")
         program = Path(argv[0])
         if not program.is_file():
             program = ROOT / program
