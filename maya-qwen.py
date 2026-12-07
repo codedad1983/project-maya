@@ -1,15 +1,18 @@
 """maya-qwen - Maya 的启动入口：自带 Qwen3.8-Flash-Next 全家桶 setup（清单来自 Strata setup.py v0.2.14）。
 
-用法与 maya.py 完全相同，只是把入口换成本文件：
+参数 1 必填：任何含 main() 的 py 脚本路径；参数 2 等后续参数原样传给它的 argparse：
 
-    python maya-qwen.py --setup            # 装一个 Qwen3.8-Flash-Next（清单选择 → 下载 → pack → 配置）
-    python maya-qwen.py                    # 正常启动已装好的模型
-    ./maya.sh  →  改成  python maya-qwen.py # run 脚本里也换一行
+    python maya-qwen.py maya.py --setup    # 装一个 Qwen3.8-Flash-Next（清单选择 → 下载 → pack → 配置）
+    python maya-qwen.py maya.py            # 正常启动已装好的模型
+    python maya-qwen.py serve/server.py --config x.json   # 服务端子进程入口
+    ./maya.sh  →  python maya-qwen.py maya.py   # run 脚本里也换一行
 
-做了什么：导入 maya，覆盖它的三个函数和下载基址 HF，其余一切（参数、流程、TUI、服务启动）
-都由 main() 负责：
+做了什么：用 exec 把参数 1 的脚本加载进独立命名空间 MAYA_NS，把四个函数、QWEN 和下载基址
+HF 覆盖在这个命名空间里，再调 MAYA_NS["main"]()——它内部互相调用时看到的就是覆盖后的版本，
+既不 monkeypatch sys.modules['maya']，也不影响 import maya 的其他调用方。其余一切
+（参数、流程、TUI、服务启动）都由参数 1 脚本的 main() 负责：
 
-  1. set_up_qwen —— 全新实现（抛弃 maya 自带的 CYBER-FROST/UD-IQ2_XS 清单）：
+  1. set_up_qwen —— 本入口自己的实现（下方 FAMILIES/MODELS 清单）：
        · 清单解析：下方 FAMILIES/MODELS + 每文件 (bytes, sha256) 与 revision pin，
          家族 qwen(ISTA GSQ-RCO) / swift / coder / unsloth(UD 系列) / gyro；
        · UI 选择：choose()（在终端里走 setup_tui 界面）选家族、尺寸、上下文、是否看图；
@@ -25,18 +28,15 @@
          和 run-*.bat/.sh（指向本文件），返回 cfg_path 交给 main() 启动。
   2. rename_programs —— 换成空实现（不把 strata(.exe) 改名成 maya(.exe)）。
   3. fix_config_names —— 换成空实现（不把配置里的 strata 路径改成 maya）。
-  4. maya.HF —— 换成 hf-mirror.com（maya 的下载 URL 都经它 format）。
+  4. MAYA_NS["HF"] —— 换成 hf-mirror.com（maya 的下载 URL 都经它 format）。
      注意：tools/ds4/vision_pack.py 有自己独立的 HF，不走本镜像。
 
-不再覆盖 write_config_qwen，也不再需要 qwen_overlay 规则层：write_config_qwen 是上游
-set_up_qwen 内部的私有步骤（maya.py 里仅 12401 行一处调用，就在 set_up_qwen 函数体内），
-本文件已整体替换 set_up_qwen，配置由 qwen_config() 直接按最终参数写好（args、引擎路径、
-run 脚本指向本文件都已就位），那条路径永远不会执行，"写盘后再改一遍"的外挂层因此整体
-退役（tools/qwen_overlay.py 与其测试、docs/QWEN_OVERLAY.md 已删除）。
+配置由 qwen_config() 一次写成最终形态（args、引擎路径、run 脚本指向本文件），
+直接交给 main() 启动。write_config_qwen 保持上游原样：它是 set_up_qwen 内部的私有步骤，
+而本入口整体替换了 set_up_qwen，那条路径不会执行。
 
-为什么要 2、3：v1.1.16 把项目从 Strata 改名为 Maya，maya.py 用
-OLD_NAMES = {"strata": "maya", ...} 做迁移，而每次启动 server_command() 都会跑一遍改名 + 写回
-json —— 本外挂的引擎名正是 strata，与这张迁移表撞名，所以直接停掉它。
+rename_programs / fix_config_names 保持空实现：本入口使用的引擎名是 strata，
+不让启动时的改名迁移把它写成 maya，配置里的引擎路径才能继续生效。
 
 从本入口启动即启用以上全部覆盖。
 """
@@ -48,6 +48,7 @@ import re
 import shutil
 import sys
 import time
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -62,20 +63,38 @@ def qwen_tool(name: str, *args: str) -> list[str]:
     return [sys.executable, str(PATCH), name, *args]
 
 import setup as S  # noqa: E402  (项目根 setup.py：S.UI / say / step / ok / warn / fail / run / ask / download)
-import maya  # noqa: E402  (项目根：仅用于末尾的 monkeypatch 赋值，方法调用一律走下方 from import)
-import maya_names as N
-
+import maya_names as N  # noqa: E402
+import serve.server as server                # noqa: E402  (不跑 __main__ 块，单纯拿到模块)
 from setup import ask, fail, ok, say, step, warn  # noqa: E402  (S.UI 存在时 ask/choose 自动走 TUI 界面)
-from maya import (choose, keep_args, mem_gb, parse_env, read_json,  # noqa: E402
-                  sha256_checked, sha256_ok, write_run_script)
 
-import download_patch  # noqa: E402  (项目根：复用它的 HF 镜像替换，本文件不再写死 maya.HF)
-download_patch.patch_endpoint()    # maya.HF 只在 download_patch 一处定义，HF_ENDPOINT 可覆盖
+# 参数 1 必填且无兜底：任何含 main() 的 py 脚本都可作为 exec 目标。消费掉它，
+# 其余参数原样留给目标脚本的 argparse（读 sys.argv[1:]）。
+if len(sys.argv) < 2:
+    raise SystemExit("usage: maya-qwen.py <program.py> [program.py args ...]")
+maya_py = Path(sys.argv[1]).resolve(strict=True)
+sys.argv = [str(maya_py), *sys.argv[2:]]
 
-maya_rename_programs = maya.rename_programs
-maya_fix_config_names = maya.fix_config_names
-maya_set_up_qwen = maya.set_up_qwen
-maya_server_command = maya.server_command
+# exec 加载目标脚本到独立命名空间：覆盖写进它的 globals，main() 里互相调用的函数
+# 就都会看到新版本；不注册进 sys.modules['maya']，import maya 的调用方不受影响。
+# __name__ 不给 "__main__"，否则 maya.py 尾部的 sys.exit(main()) 在 exec 阶段就触发。
+MAYA_NS = {"__file__": str(maya_py), "__name__": "", "__builtins__": __builtins__}
+exec(compile(maya_py.read_text(encoding="utf-8"), str(maya_py), "exec"), MAYA_NS)
+
+# qwen 侧函数用的 maya 助手：从 exec 命名空间取，和 main() 看到的是同一批函数对象
+maya_choose = None if "choose" not in MAYA_NS else MAYA_NS["choose"]
+maya_keep_args = MAYA_NS["keep_args"] if "keep_args" in MAYA_NS else None
+maya_mem_gb = MAYA_NS["mem_gb"] if "mem_gb" in MAYA_NS else None
+maya_parse_env = MAYA_NS["parse_env"] if "parse_env" in MAYA_NS else None
+maya_read_json = MAYA_NS["read_json"] if "read_json" in MAYA_NS else None
+maya_sha256_checked = MAYA_NS["sha256_checked"] if "sha256_checked" in MAYA_NS else None
+maya_sha256_ok = MAYA_NS["sha256_ok"] if "sha256_ok" in MAYA_NS else None
+maya_write_run_script = MAYA_NS["write_run_script"] if "write_run_script" in MAYA_NS else None
+
+# 上游原函数留作复用；覆盖统一在文件末尾写进 MAYA_NS
+maya_rename_programs = MAYA_NS["rename_programs"] if "rename_programs" in MAYA_NS else None
+maya_fix_config_names = MAYA_NS["fix_config_names"] if "fix_config_names" in MAYA_NS else None
+maya_set_up_qwen = MAYA_NS["set_up_qwen"] if "set_up_qwen" in MAYA_NS else None
+maya_server_command = MAYA_NS["server_command"] if "server_command" in MAYA_NS else None
 
 # ============================================================ 模型清单（Strata setup.py v0.2.14 提取）
 # ---- 从 Strata setup.py v0.2.14 提取的 Qwen3.8-Flash-Next 清单 ----
@@ -390,10 +409,10 @@ def download_pinned(url: str, dst: Path, size: int, sha: str, what: str) -> None
         return
 
     def check() -> bool:
-        if sha256_ok(dst, sha):
+        if maya_sha256_ok(dst, sha):
             mark_verified(dst, sha)
             return True
-        if sha256_checked(dst, sha):      # 旧记账命中
+        if maya_sha256_checked(dst, sha):      # 旧记账命中
             mark_verified(dst, sha)
             return True
         return False
@@ -461,7 +480,7 @@ def vision_dirs(hip: bool) -> tuple:
     return primary + build_dirs(hip)
 
 
-def _find_executable(env: str, names: tuple, fallback_dirs: tuple) -> str | None:
+def find_executable(env: str, names: tuple, fallback_dirs: tuple) -> str | None:
     """按 环境变量 → 平台对应的项目构建目录 → PATH 的顺序定位可执行文件。"""
     explicit = os.environ.get(env)
     if explicit:
@@ -487,12 +506,12 @@ def _find_executable(env: str, names: tuple, fallback_dirs: tuple) -> str | None
 
 def find_engine() -> str | None:
     """strata 引擎可执行文件：MAYA_QWEN_EXE → build[-hip] → PATH（只发现，不编译）。"""
-    return _find_executable(ENGINE_ENV, ENGINE_NAMES, build_dirs(is_hip()))
+    return find_executable(ENGINE_ENV, ENGINE_NAMES, build_dirs(is_hip()))
 
 
 def find_vision_engine() -> str | None:
     """视觉编码器 strata-vision[-hip]：MAYA_QWEN_VISION_EXE → build-vision*/bin → PATH。"""
-    return _find_executable(VISION_ENV, VISION_NAMES, vision_dirs(is_hip()))
+    return find_executable(VISION_ENV, VISION_NAMES, vision_dirs(is_hip()))
 
 
 
@@ -518,7 +537,7 @@ def choose_qwen_family(prev: dict, yes: bool) -> str:
     default = keys.index(was) if was in keys else keys.index(QWEN_FAMILY_DEFAULT)
     rows = [(f"{d['title']}（{m}）" if (m := ", ".join(qwen_sizes(k))) else d["title"], d.get("by"), d.get("about"))
             for k, d in FAMILIES.items() if qwen_sizes(k)]
-    pick = choose("Qwen3.8-Flash-Next 的哪个版本?", ["选一个模型家族："], rows, default, yes)
+    pick = maya_choose("Qwen3.8-Flash-Next 的哪个版本?", ["选一个模型家族："], rows, default, yes)
     return keys[pick]
 
 
@@ -536,7 +555,7 @@ def choose_qwen_size(fam_key: str, fam: dict, vram: float, ram: float, prev: dic
             about = f"{d['about']}。显存+内存合计 {d['ram_gb']:.0f} GB。本机: {qwen_fit(m, vram, ram)}"
         rows.append((f"{m}" + ("（推荐）" if fits and m == fits[0] else ""), note, about))
     default = names.index(was) if was in names else (names.index(fits[0]) if fits else 0)
-    pick = choose(f"{fam['title']} 的哪个尺寸?",
+    pick = maya_choose(f"{fam['title']} 的哪个尺寸?",
                        [f"显存 {vram:.0f} GB + 内存 {ram:.0f} GB："], rows, default, yes)
     return names[pick]
 
@@ -548,7 +567,7 @@ def choose_qwen_context(vram: float, prev: dict, yes: bool) -> int:
     rec = next((c for c in reversed(QWEN_CONTEXTS) if c * QWEN_KV_BYTES / 2**30 <= 0.12 * vram), QWEN_CONTEXTS[0])
     rec = prev_ctx if prev_ctx in QWEN_CONTEXTS else rec
     rows = [(f"{c // 1024}K", f"KV 缓存约 {c * QWEN_KV_BYTES / 2**30:.1f} GB 显存", None) for c in QWEN_CONTEXTS]
-    pick = choose("多长的上下文?", [f"推荐 {rec // 1024}K（显存 {vram:.0f} GB）："],
+    pick = maya_choose("多长的上下文?", [f"推荐 {rec // 1024}K（显存 {vram:.0f} GB）："],
                        rows, QWEN_CONTEXTS.index(rec), yes)
     return QWEN_CONTEXTS[pick]
 
@@ -611,14 +630,14 @@ def pack_source_records(files: list) -> list:
 
 
 def read_pack_sources(pack: Path, files: list) -> dict | None:
-    """读 pack 的 sources.json；旧版 dict 格式（{路径: 大小}）就地迁移成列表，避免 maya.pack_stale() 崩掉。"""
+    """读 pack 的 sources.json；dict 记账（路径 -> 大小）就地补成列表，供 maya.pack_stale() 读取。"""
     path = pack / PACK_SOURCES
     try:
         rec = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     cur = rec.get("files")
-    if isinstance(cur, dict):                       # 旧版记账：路径 -> size，没有 mtime
+    if isinstance(cur, dict):                       # dict 记账：路径 -> size，没有 mtime
         rec["files"] = [{"name": Path(k).name, "size": v,
                          "mtime_ns": Path(k).stat().st_mtime_ns if Path(k).exists() else 0}
                         for k, v in cur.items()]
@@ -685,12 +704,12 @@ def qwen_vision(a, fam: dict, d: Path, gguf: Path, vexe: str | None, models: Pat
     size, sha = pin
     reused = False
     if not dst.exists():
-        # 同 sha 的副本：其他家族/尺寸的根目录，或旧版 <模型>/vision/ 下的那份（大小+sha 都对才算）
+        # 同 sha 的副本：其他家族/尺寸的根目录，或 <模型>/vision/ 下的那份（大小+sha 都对才算）
         places = dict.fromkeys([models / mm, *models.glob(f"*/{mm}"), *models.glob(f"*/vision/{mm}")])
         for src in places:
             if not src.is_file() or src.stat().st_size != size:
                 continue
-            if not (file_verified(src, sha) or sha256_ok(src, sha)):
+            if not (file_verified(src, sha) or maya_sha256_ok(src, sha)):
                 continue
             try:
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -715,7 +734,7 @@ def qwen_config(a, fam_key: str, fam: dict, model: str, d: Path, pack: Path, fil
     step(9, "配置与启动脚本")
     stem = f"maya-qwen-{fam_key}-{model}" + ("-hip" if hip else "")
     cfg_path = ROOT / f"{stem}.json"
-    old = read_json(cfg_path)
+    old = maya_read_json(cfg_path)
     exe = find_engine()
     if exe is None:
         fail("找不到 strata 引擎（build/build-hip 下的 strata(.exe)，PATH 里也没有）",
@@ -733,7 +752,7 @@ def qwen_config(a, fam_key: str, fam: dict, model: str, d: Path, pack: Path, fil
     # 再跑一次 setup：上次手加的引擎开关保留（与上游 keep_args 同一名单）
     KEEP = ("--mtp-max-t", "--kv", "--vram-reserve-mib", "--pool-workers", "--experts-from-gguf", "--ple-io",
             "--expert-profile", "--expert-profile-save", "--resident-budget-gib")
-    keep_args(old.get("args") or [], args, KEEP)   # 就地改 args；返回值是"保留了哪些"的说明，不是 args
+    maya_keep_args(old.get("args") or [], args, KEEP)   # 就地改 args；返回值是"保留了哪些"的说明，不是 args
     port = a.port or 8080
     # 生成的 json 必须带 GPU：HIP 路径上 S.gpus()（只看 NVIDIA）为空时会落到 0 号卡，
     # 否则 gpu_list(cfg) 返回 []，server.py 不设 HIP_VISIBLE_DEVICES，引擎选卡就没有依据。
@@ -749,7 +768,7 @@ def qwen_config(a, fam_key: str, fam: dict, model: str, d: Path, pack: Path, fil
         cfg["host"] = a.host
     if a.api_key:
         cfg["api_key"] = a.api_key
-    env = {**(old.get("env") or {}), **parse_env(getattr(a, "env", None) or [])}
+    env = {**(old.get("env") or {}), **maya_parse_env(getattr(a, "env", None) or [])}
     if env:
         cfg["env"] = env
     cfg["log"] = str(cfg_path.with_suffix(".log"))
@@ -758,7 +777,7 @@ def qwen_config(a, fam_key: str, fam: dict, model: str, d: Path, pack: Path, fil
                         "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
     ok(f"配置: {cfg_path}")
-    script = write_run_script(cfg_path, port)
+    script = maya_write_run_script(cfg_path, port)
     note = repoint_run_script(cfg_path)          # 脚本里 maya.py → maya-qwen.py（保住 strata 引擎路径）
     ok(f"启动脚本: {script.name}" + (f" —— {note}" if note else ""))
     return cfg_path
@@ -776,7 +795,7 @@ def set_up_qwen(a, prev: dict) -> Path | None:
              "装好 NVIDIA 驱动再跑；AMD 卡设 MAYA_QWEN_BACKEND=hip 并先编好 build-hip/strata(.exe)")
     vram = sum(g["vram_gb"] for g in gpus)
     try:
-        ram, _ = mem_gb()
+        ram, _ = maya_mem_gb()
     except Exception:
         ram = S.ram_gb()
     say(f"  显存合计 {vram:.0f} GB，内存 {ram:.0f} GB，后端 {'HIP (AMD)' if hip else 'CUDA (NVIDIA)'}")
@@ -839,7 +858,8 @@ REPO_PIN_MAP.update(REV_PIN_MAP)
 
 
 def repoint_run_script(cfg_path: Path) -> str | None:
-    """把这次 setup 生成的 run 脚本改指本文件，返回说明（没改动返回 None）。"""
+    """把 run 脚本改指本文件，并在参数 1 补上 maya.py（本入口的参数 1 必填）。"""
+    wrapper = str(__file__)
     for name in (f"run-{cfg_path.stem}.bat", f"run-{cfg_path.stem}.sh"):
         script = ROOT / name
         if not script.is_file():
@@ -848,11 +868,14 @@ def repoint_run_script(cfg_path: Path) -> str | None:
             text = script.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
+        if wrapper in text:                          # 已改过：避免把 maya.py 再塞一遍
+            return f"{name} 已经通过 maya-qwen.py 启动"
         old = re.compile(re.escape(str(ROOT / "maya.py")))
-        new = str(ROOT / "maya-qwen.py")
+        # 替换路径本身（外层引号不动），在 maya-qwen.py 后接上参数 1 的 maya.py
+        new = f'{wrapper}" "{ROOT / "maya.py"}'
         patched = old.sub(lambda m: new, text)      # lambda：Windows 路径的反斜杠不能当替换模板转义
         if patched == text:
-            return f"{name} 已经通过 maya-qwen.py 启动"
+            return None
         try:
             script.write_text(patched, encoding="utf-8")
         except OSError:
@@ -869,26 +892,81 @@ def fix_config_names(cfg: dict) -> bool:
     return False
 
 def server_command(cfg_path: Path, a) -> tuple:
-    """服务器命令改走 engine_launch：子进程里替换 StrataEngine，READY 后清理引擎 working set。
-    引擎补丁在 engine_launch 里生效（父进程覆盖不到子进程）；Qwen 显示名由加载本文件时改名。"""
+    """服务器命令指向本入口（参数 1 是 serve/server.py）：子进程 exec 出的命名空间里
+    替换 StrataEngine，READY 后清理引擎 working set；Qwen 显示名由加载本文件时改名。"""
     cmd, env, info = maya_server_command(cfg_path, a)
-    return [cmd[0], str(ROOT / "engine_launch.py"), *cmd[1:]], env, info
+    return [cmd[0], str(__file__), *cmd[1:]], env, info
 
+class StrataEngine(server.StrataEngine):
+    """收到 READY 后清理引擎进程 working set；pid 去重，不重复清同一进程。"""
 
-# ============================================================ 直接覆盖
-maya.rename_programs = rename_programs
-maya.fix_config_names = fix_config_names
-maya.set_up_qwen = set_up_qwen
-maya.server_command = server_command
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)    # 阻塞直到 READY（模型加载完成）
+        proc = getattr(self, "proc", None)
+        pid = getattr(proc, "pid", None)
+        if pid is None or getattr(self, "_qwen_cleaned_pid", None) == pid:
+            return
+        self._qwen_cleaned_pid = pid
+        try:
+            script = ROOT / "tools" / "working_set_clear.py"
+            cp = subprocess.run(
+                [sys.executable, str(script), str(pid)],
+                capture_output=True, text=True, timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if cp.returncode:
+                print(f"[qwen] working set 清理脚本退出码 {cp.returncode}: "
+                      f"{cp.stderr.strip()}")
+        except Exception as exc:
+            print(f"[qwen] working set 清理失败: {exc}")
 
-maya.QWEN = "Qwen-3.8-Flash-Next"
-import maya_quants
-maya_quants.MODEL["qwen"] = "Qwen-3.8-Flash-Next"
-maya_quants.SHOWN["qwen"] = "Qwen-3.8-Flash-Next"
+# ============================================================ 覆盖 exec 命名空间
+# 写在 MAYA_NS（maya.py 函数的真实 globals）里：main → server_command / set_up_qwen 等
+# 内部调用一律看到下面这几个版本；进程里的 maya 模块仍是原版，不产生 monkeypatch 副作用。
+# 每项都先确认上游定义了这个名字才覆盖，避免上游改名/删除时凭空造出新变量。
+# 每处替换只报"哪个名字已替换"：server.py 从引擎子进程的 stdout 读 READY，
+# 这里 print 走自己的 stdout 不会碰到引擎的协议流。
+if "rename_programs" in MAYA_NS:
+    print("[qwen] MAYA_NS['rename_programs'] 已替换")
+    MAYA_NS["rename_programs"] = rename_programs
+if "fix_config_names" in MAYA_NS:
+    print("[qwen] MAYA_NS['fix_config_names'] 已替换")
+    MAYA_NS["fix_config_names"] = fix_config_names
+if "set_up_qwen" in MAYA_NS:
+    print("[qwen] MAYA_NS['set_up_qwen'] 已替换")
+    MAYA_NS["set_up_qwen"] = set_up_qwen
+if "server_command" in MAYA_NS:
+    print("[qwen] MAYA_NS['server_command'] 已替换")
+    MAYA_NS["server_command"] = server_command
+if "QWEN" in MAYA_NS:
+    print("[qwen] MAYA_NS['QWEN'] 已替换")
+    MAYA_NS["QWEN"] = "Qwen-3.8-Flash-Next"
+if "HF" in MAYA_NS:
+    print("[qwen] MAYA_NS['HF'] 已替换")
+    MAYA_NS["HF"] = f"{hf_endpoint()}/{{repo}}/resolve/{{revision}}/{{path}}"
 
-if __name__ == "__main__":
-    try:
-        sys.exit(maya.main())
-    except KeyboardInterrupt:
-        say("\nstopped.")
-        sys.exit(1)
+# Q 是 exec 时 maya.py 导入为 Q 的那份共享量化表模块（serve.server 也导入它）。
+# 改名写在 MAYA_NS["Q"] 上，既走 exec 命名空间、又是进程级副作用。
+# 同样先确认上游有这张表和这个 family，缺失时不新建。
+if "Q" in MAYA_NS and hasattr(MAYA_NS["Q"], "MODEL") and "qwen" in MAYA_NS["Q"].MODEL:
+    print("[qwen] Q.MODEL['qwen'] 已替换")
+    MAYA_NS["Q"].MODEL["qwen"] = "Qwen-3.8-Flash-Next"
+if "Q" in MAYA_NS and hasattr(MAYA_NS["Q"], "SHOWN") and "qwen" in MAYA_NS["Q"].SHOWN:
+    print("[qwen] Q.SHOWN['qwen'] 已替换")
+    MAYA_NS["Q"].SHOWN["qwen"] = "Qwen-3.8-Flash-Next"
+
+if "maya_quants" in MAYA_NS and hasattr(MAYA_NS["maya_quants"], "MODEL") and "qwen" in MAYA_NS["maya_quants"].MODEL:
+    print("[qwen] maya_quants.MODEL['qwen'] 已替换")
+    MAYA_NS["maya_quants"].MODEL["qwen"] = "Qwen-3.8-Flash-Next"
+if "maya_quants" in MAYA_NS and hasattr(MAYA_NS["maya_quants"], "SHOWN") and "qwen" in MAYA_NS["maya_quants"].SHOWN:
+    print("[qwen] maya_quants.SHOWN['qwen'] 已替换")
+    MAYA_NS["maya_quants"].SHOWN["qwen"] = "Qwen-3.8-Flash-Next"
+
+if "StrataEngine" in MAYA_NS:
+    print("[qwen] MAYA_NS['StrataEngine'] 已替换")
+    MAYA_NS["StrataEngine"] = StrataEngine
+
+try:
+    sys.exit(MAYA_NS["main"]())
+except KeyboardInterrupt:
+    sys.exit(1)

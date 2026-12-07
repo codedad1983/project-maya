@@ -99,6 +99,21 @@ class ProgramArgument(unittest.TestCase):
         self.assertIn("ARGV=['--model', 'glm-maya-s']", out.stdout)   # argv1 被消费，其余原样
         self.assertIn("HF_URL=https://hf-mirror.com/r/resolve/v/p", out.stdout)  # 覆盖进了假 maya 的 globals
 
+    def test_missing_key_is_not_created(self):
+        """上游没定义 HF 时只覆盖已存在的名字，不凭空造新变量（假 maya.py 会打印自己的 globals）。"""
+        d = Path(tempfile.mkdtemp(prefix="maya-dl-nokey-"))
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        fake = d / "fake_maya.py"
+        fake.write_text(
+            "import sys\n"
+            "def main():\n"
+            "    print('HAS_HF=' + repr('HF' in globals()))\n"
+            "    return 0\n", encoding="utf-8")
+        out = subprocess.run([sys.executable, str(ROOT / "download_patch.py"), str(fake)],
+                             capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("HAS_HF=False", out.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
