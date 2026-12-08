@@ -1,9 +1,9 @@
-"""tools/test_maya_qwen.py - maya-qwen.py 入口的测试。
+"""tools/test_maya_qwen.py - maya_patch.py 入口的测试。
 
 验证：参数 1 指定的脚本被 exec 进独立命名空间（覆盖写在它自己的 globals 里，
 不动 sys.modules['maya']）、strata 引擎/视觉编码器的程序化发现（环境变量 → 项目构建目录
 → PATH，不写死绝对路径）、rename_programs / fix_config_names 空实现且 write_config_qwen
-保持上游原样、run 脚本指向 maya-qwen.py、以及 qwen_config() 一次写出最终配置。
+保持上游原样、run 脚本指向 maya_patch.py、以及 qwen_config() 一次写出最终配置。
 
     python -m unittest tools.test_maya_qwen -v
 """
@@ -30,16 +30,16 @@ _PATCHED_QUANTS = {}
 
 
 def load_wrapper():
-    """maya-qwen.py 文件名带连字符，按路径加载成模块；全测试共享一份。"""
+    """maya_patch.py 文件名带连字符，按路径加载成模块；全测试共享一份。"""
     if "m" not in _WRAPPER_CACHE:
         import maya_quants
         for name in ("MODEL", "SHOWN"):
             _PATCHED_QUANTS[name] = getattr(maya_quants, name).copy()
-        spec = importlib.util.spec_from_file_location("maya_qwen_under_test", ROOT / "maya-qwen.py")
+        spec = importlib.util.spec_from_file_location("maya_qwen_under_test", ROOT / "maya_patch.py")
         m = importlib.util.module_from_spec(spec)
         # wrapper 顶层无条件消费参数 1，末尾也无条件 sys.exit(main())：
         # 测试只取它定义的函数，用 --help 让 argparse 提前退出，吞掉 SystemExit 即可。
-        argv = [str(ROOT / "maya-qwen.py"), str(ROOT / "maya.py"), "--help"]
+        argv = [str(ROOT / "maya_patch.py"), str(ROOT / "maya.py"), "--help"]
         with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
             try:
                 spec.loader.exec_module(m)
@@ -308,7 +308,7 @@ class MigrationDisabled(unittest.TestCase):
 
 
 class RunScriptRepoint(unittest.TestCase):
-    """run 脚本改指 maya-qwen.py：否则从脚本启动时没有任何包装层，改名迁移照样覆盖 exe。"""
+    """run 脚本改指 maya_patch.py：否则从脚本启动时没有任何包装层，改名迁移照样覆盖 exe。"""
 
     def setUp(self):
         self.m = load_wrapper()
@@ -322,14 +322,14 @@ class RunScriptRepoint(unittest.TestCase):
         with patch.object(self.m, "ROOT", self.d):
             note = self.m.repoint_run_script(self.d / "maya-cyber-frost.json")
         text = script.read_text(encoding="utf-8")
-        self.assertIn("maya-qwen.py", text)
+        self.assertIn("maya_patch.py", text)
         # 参数 1 必须补上 maya.py；wrapper 路径取自 __file__（项目根），不受 patch 的 ROOT 影响
-        self.assertIn(f'"{ROOT / "maya-qwen.py"}" "{self.d / "maya.py"}"', text)
-        self.assertIn("maya-qwen.py", note)
+        self.assertIn(f'"{ROOT / "maya_patch.py"}" "{self.d / "maya.py"}"', text)
+        self.assertIn("maya_patch.py", note)
 
     def test_is_idempotent(self):
         script = self.d / "run-maya-cyber-frost.bat"
-        already = f'"C:/py.exe" "{ROOT / "maya-qwen.py"}" "{self.d / "maya.py"}" --config x.json\n'
+        already = f'"C:/py.exe" "{ROOT / "maya_patch.py"}" "{self.d / "maya.py"}" --config x.json\n'
         script.write_text(already, encoding="utf-8")
         with patch.object(self.m, "ROOT", self.d):
             note = self.m.repoint_run_script(self.d / "maya-cyber-frost.json")
@@ -343,7 +343,7 @@ class RunScriptRepoint(unittest.TestCase):
         with patch.object(self.m, "ROOT", self.d):
             self.m.repoint_run_script(self.d / "maya-cyber-frost.json")
         text = script.read_text(encoding="utf-8")
-        self.assertIn("maya-qwen.py", text)
+        self.assertIn("maya_patch.py", text)
         self.assertIn(f'"{self.d / "maya.py"}"', text)   # sh 脚本同样带参数 1
 
     def test_without_a_script(self):
@@ -351,7 +351,7 @@ class RunScriptRepoint(unittest.TestCase):
             self.assertIsNone(self.m.repoint_run_script(self.d / "maya-cyber-frost.json"))
 
     def test_qwen_config_writes_the_final_config_and_repoints_the_script(self):
-        # 流程：qwen_config() 一次写全配置（没有"写盘后应用规则"这一步），run 脚本改指 maya-qwen.py
+        # 流程：qwen_config() 一次写全配置（没有"写盘后应用规则"这一步），run 脚本改指 maya_patch.py
         script = self.d / "run-maya-qwen-gyro-Gyro-S.bat"
         script.write_text(f'"C:/py.exe" "{self.d / "maya.py"}" --config x.json\r\n', encoding="utf-8")
         exe = self.d / "build" / "strata.exe"
@@ -379,7 +379,7 @@ class RunScriptRepoint(unittest.TestCase):
         self.assertEqual(cfg["installer"]["family"], "gyro")
         self.assertEqual(cfg["installer"]["qwen_quant"], "Gyro-S")
         self.assertNotIn("quant", cfg["installer"])
-        self.assertIn("maya-qwen.py", script.read_text(encoding="utf-8"))   # 脚本经 maya-qwen.py 启动
+        self.assertIn("maya_patch.py", script.read_text(encoding="utf-8"))   # 脚本经 maya_patch.py 启动
 
     def test_qwen_config_defaults_gpu_to_zero_when_no_gpu_detected(self):
         # HIP 路径上 S.gpus() 只看 NVIDIA，返回空；生成的 json 仍须带一个非空 "gpu" 字段。
@@ -419,15 +419,15 @@ class EntryArgument(unittest.TestCase):
         return p
 
     def test_missing_program_exits_with_usage(self):
-        out = subprocess.run([sys.executable, str(ROOT / "maya-qwen.py")],
+        out = subprocess.run([sys.executable, str(ROOT / "maya_patch.py")],
                              capture_output=True, text=True, cwd=ROOT)
         self.assertNotEqual(out.returncode, 0)
-        self.assertIn("usage: maya-qwen.py <program.py>", out.stdout + out.stderr)
+        self.assertIn("usage: maya_patch.py <program.py>", out.stdout + out.stderr)
 
     def test_program_from_argv1_and_rest_passed_through(self):
         fake = self._fake_maya()
         out = subprocess.run(
-            [sys.executable, str(ROOT / "maya-qwen.py"), str(fake), "--setup", "--port", "1234"],
+            [sys.executable, str(ROOT / "maya_patch.py"), str(fake), "--setup", "--port", "1234"],
             capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("ARGV=['--setup', '--port', '1234']", out.stdout)  # argv1 被消费，其余原样
@@ -454,7 +454,7 @@ class QwenToolDispatch(unittest.TestCase):
                 self.assertTrue((ROOT / "tools" / "qwen" / name).is_file())
 
     def test_wrapper_does_not_launch_top_level_tools(self):
-        src = (ROOT / "maya-qwen.py").read_text(encoding="utf-8")
+        src = (ROOT / "maya_patch.py").read_text(encoding="utf-8")
         for name in self.TOOLS:
             with self.subTest(tool=name):
                 self.assertNotIn(f'"tools" / "{name}"', src)
@@ -472,7 +472,7 @@ class ServerChildQuants(unittest.TestCase):
         with patch.object(self.m, "maya_server_command", return_value=(upstream, {"A": "1"}, {"label": "x"})) as orig:
             cmd, env, info = self.m.server_command(Path("c.json"), SimpleNamespace())
         orig.assert_called_once()
-        self.assertEqual(cmd, [sys.executable, str(ROOT / "maya-qwen.py"),
+        self.assertEqual(cmd, [sys.executable, str(ROOT / "maya_patch.py"),
                                str(ROOT / "serve" / "server.py"), "--engine", "maya"])
         self.assertEqual(env, {"A": "1"})
         self.assertEqual(info, {"label": "x"})
@@ -480,7 +480,7 @@ class ServerChildQuants(unittest.TestCase):
     def test_patch_quants_lives_in_wrapper_not_pack_patch(self):
         src = (ROOT / "pack_patch.py").read_text(encoding="utf-8")
         self.assertNotIn("patch_quants", src)       # pack_patch 只补路径、转发工具，不改名
-        wrapper = (ROOT / "maya-qwen.py").read_text(encoding="utf-8")
+        wrapper = (ROOT / "maya_patch.py").read_text(encoding="utf-8")
         self.assertIn('MAYA_NS["Q"].MODEL["qwen"]', wrapper)   # 改名定义在入口 wrapper 的 exec 命名空间
         self.assertIn('MAYA_NS["Q"].SHOWN["qwen"]', wrapper)
         self.assertNotIn("import maya_quants", wrapper)        # 改名走 exec 命名空间里的共享 Q
@@ -631,12 +631,12 @@ class EnginePatch(unittest.TestCase):
         program.write_text("class StrataEngine:\n    def __init__(self, *a, **k):\n        pass\n\n\n"
                            "def main():\n    return 0\n", encoding="utf-8")
 
-        source = (ROOT / "maya-qwen.py").read_text(encoding="utf-8")
+        source = (ROOT / "maya_patch.py").read_text(encoding="utf-8")
         source = source.replace('sys.exit(MAYA_NS["main"]())', 'pass', 1)
-        ns = {"__name__": "__main__", "__file__": str(ROOT / "maya-qwen.py")}
-        argv = [str(ROOT / "maya-qwen.py"), str(program)]
+        ns = {"__name__": "__main__", "__file__": str(ROOT / "maya_patch.py")}
+        argv = [str(ROOT / "maya_patch.py"), str(program)]
         with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
-            exec(compile(source, str(ROOT / "maya-qwen.py"), "exec"), ns)
+            exec(compile(source, str(ROOT / "maya_patch.py"), "exec"), ns)
         return ns
 
     def test_clean_after_super_and_dedup_by_pid(self):

@@ -16,9 +16,6 @@ Like download_patch.py, the program is exec'd into its own namespace and that na
 name is deliberately not "__main__": each helper's own `if __name__ == "__main__"` block would otherwise run as well.
 Because the namespace is the functions' real globals, assignments made here are visible to every function in the
 program; it is not registered in sys.modules, so imported modules are untouched.
-
-This runner only supplies paths and sibling modules.  The Qwen display names (maya_quants) are handled by
-maya-qwen.py (loaded by engine_launch.py in the dashboard-server child); the pack helpers do not need them.
 """
 from __future__ import annotations
 
@@ -52,25 +49,23 @@ def _supply_missing_modules() -> None:
     sys.modules["_paths"] = paths
 
 
-if __name__ == "__main__":
-    try:
-        argv = sys.argv[1:]
-        if not argv:
-            raise SystemExit("usage: pack_patch.py <program> [args ...]")
+try:
+    argv = sys.argv[1:]
+    if not argv:
+        raise SystemExit("usage: pack_patch.py <program> [args ...]")
 
-        program = Path(argv[0])
-        if not program.is_file():
-            program = QWEN_TOOLS / program
-        program = program.resolve(strict=True)
+    program = Path(argv[0])
+    if not program.is_file():
+        program = QWEN_TOOLS / program
+    program = program.resolve(strict=True)
 
-        _add_to_path(QWEN_TOOLS)                  # strata_gguf, gguf_reader, strata_control, ...
-        _add_to_path(program.parent)              # the target's own directory, if elsewhere
-        _supply_missing_modules()                 # fake _paths before tools/ joins sys.path
+    _add_to_path(QWEN_TOOLS)                  # strata_gguf, gguf_reader, strata_control, ...
+    _add_to_path(program.parent)              # the target's own directory, if elsewhere
+    _supply_missing_modules()                 # fake _paths before tools/ joins sys.path
 
-        sys.argv = [str(program), *argv[1:]]      # argparse in main() reads sys.argv[1:]
-        ns = {"__file__": str(program), "__name__": "", "__builtins__": __builtins__}
-        exec(compile(program.read_text(encoding="utf-8"), str(program), "exec"), ns)
-        sys.exit(ns["main"]())
-    except KeyboardInterrupt:
-        print("\nstopped.")
-        sys.exit(1)
+    sys.argv = [str(program), *argv[1:]]      # argparse in main() reads sys.argv[1:]
+    ns = {"__file__": str(program), "__name__": "", "__builtins__": __builtins__}
+    exec(compile(program.read_text(encoding="utf-8"), str(program), "exec"), ns)
+    sys.exit(ns["main"]())
+except KeyboardInterrupt:
+    sys.exit(1)
