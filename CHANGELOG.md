@@ -4,6 +4,169 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.21 - 2026-12-16
+
+AMD speed release for **DeepSeek-V4.1-Flash**: faster prompt reading and writing by default on AMD RDNA 3 GPUs with
+identical answers, a faster helper mode for an AMD Gorgon Halo with a discrete AMD card, and an opt-in fast prompt
+mode. NVIDIA, Intel and CPU setups are unchanged.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Faster by default on AMD RDNA 3 (HIP), with identical answers.** On the AMD Gorgon Halo's built-in GPU,
+  DeepSeek-V4.1-Flash-1214 Maya-XS now reads prompts at **384 / 621 tokens/s** (2K / 8K; 304 / 519 in v1.2.20,
+  +26% / +20%) and writes at **40.1 tokens/s** (39.1 in v1.2.20), with the same greedy answers as v1.2.20. The engine
+  adapts to each GPU and its free memory, and every new default can be switched off on its own.
+- **Opt-in fast prompt mode on AMD RDNA 3: `DS4_PROMPT_FAST=1`.** On the Gorgon Halo it reads prompts at
+  **502 tokens/s at 2K and 847 tokens/s at 8K** (+65% / +63% over v1.2.20), with the same answer quality on our
+  50-text check.
+- **Faster helper mode for an AMD Gorgon Halo with a discrete AMD card** (`DS4_HELPER`). With an RX 7900 XTX helping the
+  Gorgon Halo, prompts are read at **602 tokens/s at 2K and 1,093 tokens/s at 8K** (+45% / +60% over v1.2.20). The
+  helper's memory is now sized automatically (`DS4_HELPER_GB=auto`).
+- **New, opt-in on Linux: `--setup --ds4-calibrate-layout`** compares the single-GPU, split and helper layouts on a PC
+  with an AMD APU and discrete AMD cards, and keeps the fastest one it confirms.
+- Setup now also finds ROCm's rocBLAS and hipBLASLt libraries when ROCm ships them in nested folders.
+
+## v1.2.20 - 2026-12-16
+
+Hotfix for **DeepSeek-V4.1-Flash** and **Qwen4-35B-A3B**: concurrent conversations on NVIDIA, Windows multi-GPU
+out-of-memory on copied experts, Windows CPU-lane worker contention, literal image tags in messages, mixed EXL3 packs,
+DeepSeek-V4.1-Flash-1214 Maya-S in setup, the Maya-XS download pin, Qwen4 FITQ on Pascal GPUs, and the Qwen4
+UD-Q5_K_XL checksum.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Added DeepSeek-V4.1-Flash-1214 Maya-S to setup and the Models page** (`--model deepseek-1214-maya-s`). Six-file
+  split with ~149 GB of weights to place in memory (plus the 161 GB Q6_K n-gram tables read from the SSD), sharing the
+  2-bit DSpark drafter and BF16 vision tower with Maya-XS. Setup suggests Maya-S on PCs with enough memory and Maya-XS
+  on smaller ones.
+- **Fix for wrong answers when running several conversations at once on NVIDIA** (#1743, reported with a reproducer by
+  @hajekt2; awaiting the reporter's confirmation). With `--parallel` above 1 and long prompts, concurrent
+  conversations could interfere with one another during generation. Each launch now keeps its own per-conversation
+  inputs, leaving single-conversation answers unchanged.
+- **Fixed: out-of-memory errors on the first prompt and long load times on Windows PCs with multiple NVIDIA GPUs**
+  (#918 reported by @paull325; #1774 reported by @DAIKICHI-PSC and @jakromm). Pinning copied CPU-lane experts in RAM is
+  now off by default on Windows when using more than one NVIDIA GPU, avoiding Windows's per-process pinning cap; set
+  `DS4_COPY_PIN=1` to force it on. Linux, single-GPU Windows, AMD and Intel setups are unchanged.
+- **Fixed: Windows CPU-lane worker contention when checking `DS4_IQ_AVX2`** (#1525, found with @Zonnery's
+  measurements). The CPU lane now reads `DS4_IQ_AVX2` once at startup instead of on every work chunk across worker
+  threads, avoiding Windows's process-wide environment lock during decode.
+- **Fixed: third-party EXL3 packs that keep some attention weights in FP16 or BF16** (#1740 by @DoktorMincs, #1766 by
+  @gopinath87607, confirmed in #1771 by @yv84). Mixed-format batches now dispatch EXL3 and dense matrices separately,
+  while uniform EXL3 and GGUF packs take the same path as before.
+- **Updated the DeepSeek-V4.1-Flash-1214 Maya-XS download pin** for fresh installs. Existing verified local copies
+  continue to work without re-downloading.
+
+### Qwen4-35B-A3B (`maya-qwen4moe`)
+- **Fixed: garbled FITQ answers on NVIDIA Pascal GPUs (such as P104-100 / GTX 10-series) when drafting is enabled**
+  (#1756, reported by @ptobiasdiaz; cause confirmed and patch tested by @NotebookKiller). Multi-token projection
+  kernels that require compute capability 7.0 or newer are now skipped below 7.0, falling back to the compatible
+  multi-token kernel. Volta and newer GPUs are unchanged.
+- **Fixed: fresh installs of `UD-Q5_K_XL` failing their checksum since v1.2.12.** Setup now accepts both published
+  SHA-256 hashes of part 1 (the pinned revision and the repository's current copy), so new downloads and existing
+  installs both verify.
+
+### Server
+- **Fixed: a literal `<｜deepseek_image｜>` tag in text no longer returns HTTP 400 on DeepSeek-V4.1-Flash-1214**
+  (#1770, reported by @DikiyLifter). Literal placeholder text in user, assistant, reasoning or tool messages is kept as
+  ordinary characters, while real image inputs continue to work as before.
+
+## v1.2.19 - 2026-12-15
+
+Hotfix for **GLM-5.3-Flash on Windows PCs with several NVIDIA cards**.
+
+### GLM-5.3-Flash (`maya`)
+- **Fixed: GLM-5.3-Flash answers at full speed again on Windows with several NVIDIA cards** (#1696, traced to its
+  cause by @anyezhixie, confirmed by @Coldcelestial and @checkpoint51677). On Windows the engine checks whether the
+  cards are done without pausing between checks, as up to v1.2.13; on every system a wait now ends as soon as the cards
+  are done.
+
+## v1.2.18 - 2026-12-15
+
+Hotfix for **DeepSeek-V4.1-Flash on AMD Ryzen AI Max (Strix Halo / Gorgon Halo) under Linux** when the BIOS sets a
+large amount of memory aside for the graphics.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Fixed: fewer experts in graphics memory after updating to v1.2.17.** On a Ryzen AI Max PC whose BIOS gives the
+  graphics a large dedicated share (for example 96 GB), v1.2.17 counted that memory as if it came out of the PC's
+  remaining RAM and placed far fewer experts in it, reading more of them from the SSD instead. The
+  engine now reads how much memory is dedicated to the graphics and limits only the shared part, so these PCs place
+  their experts as in v1.2.16 again. PCs where the graphics share the system RAM keep v1.2.17's safer loading.
+  Workaround for v1.2.17: `MAYA_DS4_UMA_CAP=0` in the config's environment.
+
+## v1.2.17 - 2026-12-15
+
+**DeepSeek-V4.1-Flash-1214** on Maya: DeepSeek's new checkpoint with Maya's own **Maya-XS** GGUF and all nine of
+unsloth's 1214 GGUFs, under its own name in the setup and on the Models page; DeepSeek on **Intel Arc** (experimental);
+faster prompt reading for DeepSeek on NVIDIA, a safer default on AMD Ryzen AI Max PCs with a Radeon card, and fixes
+from the community.
+
+### DeepSeek-V4.1-Flash-1214 (`maya-ds4`)
+- **New model: DeepSeek-V4.1-Flash-1214** (748 B, MIT, up to 1M context, reads pictures). Its own entry in the setup's
+  model list and on the Models page (`./setup.sh --model deepseek-1214`, or `deepseek-1214-maya-xs` for Maya-XS
+  directly). Existing DeepSeek-V4.1-Flash-1017 installs and configs are not changed.
+- **Maya-XS** ([peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)):
+  first in the list and recommended on every PC; about 121 GB in memory for the model, its DSpark drafter and the
+  vision tower, with the n-gram tables read from the SSD (about 283 GB to download). Its default sampling is the
+  page's Balanced preset (temperature 0.6, top-p 0.95, top-k 20); a request's own values always win.
+- **unsloth's nine 1214 GGUFs** listed below Maya-XS, smallest first (UD-IQ1_S to UD-Q8_K_XL; also by name, e.g.
+  `--model deepseek-1214-ud-iq1_m`). For each, only the model files come from unsloth's repo: the n-gram tables (one
+  161 GB copy shared by all), the DSpark drafter and the vision tower come from Maya's. Not offered on Intel GPUs yet.
+- **Refusal ablation for DeepSeek-V4.1-Flash-1214 Maya-XS:** Maya's own direction file is in the model's repo; the
+  setup downloads it and the Models page shows its switch. It is off until you switch it on (the Models page, or a
+  request's `"ablate"`), and with it off the answers are the same as before. On our held-out test prompts (thinking
+  off) the share of refused requests went from 98% to 2%, with no refusals of ordinary requests with it on or off.
+- **The 1214 prompt format:** parallel tool calls, a reasoning effort as a number (1-100) or a word, and system
+  messages in the middle of a conversation, exactly as DeepSeek's own encoder writes them.
+- Measured on three Tesla V100s (`./maya.sh --bench`, Maya-XS, DSpark drafting on): prompt reading 475 tokens/s (2K)
+  and 842 tokens/s (8K), answers 58.3 tokens/s.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`) on Intel Arc (experimental, Windows and WSL2)
+- **DeepSeek runs on discrete Intel Arc cards** (A- and B-series), under Windows and under Linux through WSL2, with the
+  1214 Maya-XS GGUF and its n-gram tables: text, pictures, tool calls and thinking, one conversation at a time
+  (`./maya.sh --backend intel --model deepseek-1214-maya-xs`; Windows: `START-MAYA.bat` with the same options). The
+  experts that do not fit in the card's VRAM and the PC's RAM are read from the SSD, so it starts with 64 GB of RAM.
+- Tested on one Arc B580 12 GB with Maya-XS of 1214: the same greedy answers token for token under Windows 11 and
+  WSL2. Under WSL2 Intel's GPU runtime 26.x is needed (the setup says how to install it); under Windows the driver
+  prepares the engine's GPU programs once, during the first answer (10-15 minutes on a B580; the setup says so).
+- Not yet on Intel: more than one GPU, and EXL3 quants. Integrated Intel graphics are refused with a message.
+
+### DeepSeek engine (`maya-ds4`, every DeepSeek checkpoint)
+- **Faster prompt reading on NVIDIA:** on three V100s DeepSeek reads prompts 11% faster at 2K tokens and 6% faster at
+  8K than v1.2.16 (`./maya.sh --bench --compare`).
+- **AMD Ryzen AI Max (Halo) beside a Radeon card:** the setup now recommends the processor's own GPU alone for
+  DeepSeek (the split with the discrete card could run out of memory while loading), and the engine keeps the memory
+  such a GPU shares with the PC in mind while it loads. The split stays selectable.
+- **AMD:** a restarted engine waits until the old one has ended and its memory is back, and an engine that was
+  restarting when the server stopped no longer outlives it.
+- **CUDA graphs stay on** with `MAYA_DS4_GRAPHS=1` (#1720 by @meteorite6; part of #1728).
+- **Windows:** an opt-in read queue for the experts (`DS4_IO_IOCP=1`), and small uploads that no longer wait behind
+  big copies (#1717 by @meteorite6).
+- **RAM store (`--ssd-cache`)** holds more experts of a mixed-format GGUF in the same RAM, and an opt-in mode lets the
+  GPU read the store directly (`DS4_STORE_PIN=1`) (#1716 by @meteorite6).
+- **IQ1_S experts on the CPU** take a shorter AVX-512 VNNI path with the same results, bit for bit (#1719 by
+  @meteorite6).
+- **Prompt lookup drafting** starts with a small table and grows it only for long conversations (#1715 by @meteorite6).
+- **Packing your own 1214 EXL3 quant** (`tools/ds4/pack.py`) works with `fp8_dense.py`'s dense file (#1734 by
+  @olobarius) and points at 1214's own vision tower and n-gram tables.
+- Downloads of other publishers' files keep working when a publisher rewrites its repo's history (the same files are
+  taken from its main branch only when their size and sha256 match).
+
+### Everything else
+- **`MAYA_NO_OPEN=1`** keeps the browser from opening when the server is ready; the web page is still served (idea by
+  @DarkCodeWizard, #1721).
+- **`./maya.sh --bench`** measures prompt reading cold, so a cached conversation no longer makes it look faster (#1713).
+- Qwen4 setup: says why a part of the n-gram table is skipped, and `--check-file` points to `--ple` where it is
+  needed (#1711).
+- Qwen4: a build warning on non-IMMA builds removed (#1726).
+- CI: a Windows MSVC + CUDA build of `maya-ds4` on every change.
+
+### Known behaviour
+- Answers at temperature 0 (greedy) can differ between two runs of the same question where two next words are almost
+  equally likely.
+- On Linux, a Radeon RX 7900 card (gfx1100) needs ROCm's rocBLAS kernels for gfx1100: the setup warns when they are
+  missing (`[!] ROCm's rocBLAS Tensile library ... has no kernels for gfx1100`); install the package it names.
+
+### Contributors
+Thanks to @meteorite6 (#1715, #1716, #1717, #1719, #1720), @olobarius (#1734) and @DarkCodeWizard (#1721).
+
 ## v1.2.16 - 2026-12-13
 
 Hotfix for **Qwen4-35B-A3B** (`maya-qwen4moe`) on multi-GPU PCIe setups with ACS/IOMMU enabled (#1712 by @tenkun0317, fixes #1710).
