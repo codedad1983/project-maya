@@ -2138,7 +2138,10 @@ __global__ void __launch_bounds__(1024) group_par2_kernel(const int* __restrict_
                                                           int* n_groups, const int* __restrict__ slot,
                                                           float* __restrict__ w,
                                                           const unsigned long long* __restrict__ eptr,
-                                                          const int* __restrict__ who) {
+                                                          const int* __restrict__ who, int cap) {
+    // (cap > 0: an expert with more than cap entries - a window of more than cap tokens that route to it - is as many
+    //  groups of at most cap, its entries in their order: the kernels that take the groups then need no more than cap
+    //  entries an expert, and an entry's sums are its own whatever group it is in)
     __shared__ int ent[16 * 16];
     __shared__ int sc[1024];
     __shared__ int wt[32], wf[32], wo[32], wg[32];
@@ -2156,7 +2159,8 @@ __global__ void __launch_bounds__(1024) group_par2_kernel(const int* __restrict_
     if (mine >= 0) atomicAdd(&sc[mine], 1);
     __syncthreads();
     const int c = e < n_exp ? sc[e] : 0;
-    int v = c, f = c > 0 ? 1 : 0;   // (inclusive scans over the warp's lanes)
+    const int ng = c <= 0 ? 0 : cap > 0 ? (c + cap - 1) / cap : 1;   // (this expert's groups)
+    int v = c, f = ng;   // (inclusive scans over the warp's lanes)
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
         const int a = __shfl_up_sync(0xffffffffu, v, o), b = __shfl_up_sync(0xffffffffu, f, o);
@@ -2186,10 +2190,13 @@ __global__ void __launch_bounds__(1024) group_par2_kernel(const int* __restrict_
     }
     __syncthreads();
     const int Sc = v + wo[warp], Sg = f + wg[warp];
-    const int off = Sc - c, gi = Sg - (c > 0 ? 1 : 0);
+    const int off = Sc - c, gi = Sg - ng;
     if (e < n_exp && c > 0) {
-        grp_ptr[gi] = eptr ? eptr[e] : (unsigned long long) (base + (size_t) (slot ? slot[e] : e) * stride);
-        grp_start[gi] = off;
+        const unsigned long long wp = eptr ? eptr[e] : (unsigned long long) (base + (size_t) (slot ? slot[e] : e) * stride);
+        for (int q = 0; q < ng; ++q) {
+            grp_ptr[gi + q] = wp;
+            grp_start[gi + q] = off + q * cap;   // (ng 1: off)
+        }
         int k = off;
         for (int i = 0; i < n_ent; ++i)
             if (ent[i] == e) grp_ent[k++] = (i / n_used) * 16 + i % n_used;
@@ -2542,7 +2549,7 @@ __global__ void __launch_bounds__(1024) moe_sort_kernel(const int* __restrict__ 
 #endif
 }
 #if defined(MAYA_USE_HIP)
-// Multi-block O(N log^2 N) bitonic sort per expert: deterministic ascending token order across all CUs (T <= 4096).
+// Multi-block O(N log^2 N) bitonic sort per expert: deterministic ascending token order across all CUs (T <= 8192).
 __global__ void __launch_bounds__(256) moe_sort_order_kernel(const int* __restrict__ bounds, int* __restrict__ tok,
                                                              int* __restrict__ row_of, int n_used) {
     const int s = (int) blockIdx.x;
@@ -2557,7 +2564,7 @@ __global__ void __launch_bounds__(256) moe_sort_order_kernel(const int* __restri
         }
         return;
     }
-    __shared__ int sh[4096];
+    __shared__ int sh[8192];   // (an expert's rows: at most a row a token, T <= 8192)
     int m = 1;
     while (m < n) m <<= 1;
     for (int i = tid; i < m; i += 256) sh[i] = i < n ? tok[b0 + i] : 0x7fffffff;
@@ -3287,7 +3294,7 @@ void gemv_bf16w(const uint16_t* W, size_t ld, int k, int n, const float* x, size
     gemv<uint16_t>(W, ld, k, n, x, ldx, ncol, y, ldy, alpha, s);
 }
 // rms_a's warp sums (8 floats a row, up to 32 rows), a buffer a device, made once
-float* rms_wsum_buf() {
+float* rms_wsum_buf(cudaStream_t s = nullptr) {
     int dev = 0;
     cudaGetDevice(&dev);
     static std::mutex mu;
@@ -3295,6 +3302,12 @@ float* rms_wsum_buf() {
     std::lock_guard<std::mutex> lk(mu);
     auto it = bufs.find(dev);
     if (it != bufs.end()) return it->second;
+    if (s != nullptr) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+            return nullptr;   // (never cudaMalloc during an active capture, and do not cache nullptr)
+        }
+    }
     float* p = nullptr;
     if (cudaMalloc(&p, sizeof(float) * 8 * 32) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -3303,6 +3316,7 @@ float* rms_wsum_buf() {
     bufs[dev] = p;
     return p;
 }
+void rms_reserve() { (void) rms_wsum_buf(nullptr); }
 bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float eps, float* y, size_t ldy, cudaStream_t s,
              Q8Out q8) {
     if (rows <= 0) return false;
@@ -3310,7 +3324,7 @@ bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float 
     static const int ahead = !(std::getenv("HY4_RMS_AHEAD") && std::atoi(std::getenv("HY4_RMS_AHEAD")) == 0);   // (=0: as before)
     static const bool split = !(std::getenv("HY4_RMS_SPLIT") && std::getenv("HY4_RMS_SPLIT")[0] == '0');
     if (split && ahead && rows <= 32 && n <= kRmsPer * 256 && n >= 1024) {
-        float* wsum = rms_wsum_buf();
+        float* wsum = rms_wsum_buf(s);
         if (wsum != nullptr) {
             rms_a_kernel<<<dim3(4, (unsigned) rows), 64, 0, s>>>(x, ldx, n, wsum);
             rms_b_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) rows), 256, 0, s>>>(x, ldx, n, w, eps, y, ldy,
@@ -3327,6 +3341,7 @@ bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float 
 // the old buffer is freed under the buffers' lock, and the free waits for the GPU's queued work: in tensor parallel that
 // work can wait for another member's sum, and that member for the lock.
 void hc_reserve(int T) {
+    (void) rms_wsum_buf(nullptr);
     (void) hc_part_buf(T);
     (void) hc_cnt_buf(T);
     (void) hc_wsum_buf(T);
@@ -3634,21 +3649,28 @@ void router(const float* logits, int T, int n_exp, const float* bias, int n_used
         router_kernel<<<(unsigned) T, 1024, 0, s>>>(logits, n_exp, bias, n_used, norm ? 1 : 0, scale, ids, w);
     check("router");
 }
-void group_experts(const int* ids, int T, int n_used, int n_exp, const uint8_t* base, size_t stride,
+bool group_experts(const int* ids, int T, int n_used, int n_exp, const uint8_t* base, size_t stride,
                    unsigned long long* grp_ptr, int* grp_start, int* grp_ent, int* n_groups, cudaStream_t s,
-                   const int* slot, float* w, const unsigned long long* eptr, const int* who) {
+                   const int* slot, float* w, const unsigned long long* eptr, const int* who, int cap) {
     static const bool serial = std::getenv("HY4_GROUP_SERIAL") != nullptr;   // (the earlier one-thread sort)
     static const bool par2 = !(std::getenv("HY4_GROUP_PAR2") && std::getenv("HY4_GROUP_PAR2")[0] == '0');   // (=0: group_par_kernel)
-    if (!serial && par2 && n_exp <= 1024 && T * n_used <= 16 * 16)
+    // (HY4_GROUP_CAP=0: no group split - a window of more than 8 tokens by the 16-entry kernels, as before)
+    static const bool cap_on = !(std::getenv("HY4_GROUP_CAP") && std::getenv("HY4_GROUP_CAP")[0] == '0');
+    if (!serial && par2 && n_exp <= 1024 && T * n_used <= 16 * 16) {
+        const int cp = cap_on && cap > 0 && T > cap ? cap : 0;
         group_par2_kernel<<<1, 1024, 0, s>>>(ids, T, n_used, n_exp, base, stride, grp_ptr, grp_start, grp_ent, n_groups,
-                                             slot, w, eptr, who);
-    else if (!serial && n_exp <= 1024)
+                                             slot, w, eptr, who, cp);
+        check("group_experts");
+        return cp > 0;
+    }
+    if (!serial && n_exp <= 1024)
         group_par_kernel<<<1, 1024, 0, s>>>(ids, T, n_used, n_exp, base, stride, grp_ptr, grp_start, grp_ent, n_groups,
                                             slot, w, eptr, who);
     else
         group_kernel<<<1, 256, 0, s>>>(ids, T, n_used, n_exp, base, stride, grp_ptr, grp_start, grp_ent, n_groups, slot, w,
                                        eptr, who);
     check("group_experts");
+    return false;
 }
 void plan_experts(const int* ids, int n_used, const uint8_t* base, size_t stride, unsigned long long* plan,
                   cudaStream_t s, const int* slot, float* w, const unsigned long long* eptr, const int* who) {
@@ -4150,7 +4172,7 @@ void moe_sort(const int* ids, int T, int n_used, int n_exp, int* bounds, int* to
     }
     const int n_bins = slot ? n_slots : n_exp;
 #if defined(MAYA_USE_HIP)
-    const int fast = T <= 4096 ? 1 : 0;
+    const int fast = T <= 8192 ? 1 : 0;
     moe_sort_kernel<<<1, 1024, 0, s>>>(ids, T * n_used, n_bins, bounds, tok, row_of, n_used, slot, w, fast);
     if (fast && n_bins > 0) moe_sort_order_kernel<<<(unsigned) n_bins, 256, 0, s>>>(bounds, tok, row_of, n_used);
 #else

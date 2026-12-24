@@ -112,6 +112,68 @@ class Settings(unittest.TestCase):
         self.used.stop()
         self.tmp.cleanup()
 
+    def test_nemochonk_parallel_round_trip(self):
+        cfg = {
+            "exe": str(self.d / "maya-nemochonk"), "backend": "hip", "gpu": [0],
+            "args": ["--serve", "--backend", "hip", "--model", str(self.d / "nc.gguf"),
+                     "--max-context", "32768", "--kv", "f16", "--gpus", "0", "--drafting", "auto"],
+            "installer": {"family": "nemochonk", "quant": "NemoChonk-Nano-95B-A7B-Preview-Maya-L",
+                          "nemochonk_quant": "maya-l", "mtp": "builtin", "drafting": "auto"},
+        }
+        self.assertEqual(M.settings_of(cfg)["parallel"], 1)
+        self.assertEqual(M.apply(cfg, {"parallel": 1}), cfg)
+        for mode, flag in (("mtp", "mtp"), ("lookup", "lookup"), ("mtp+lookup", "mtp+lookup"),
+                           ("none", "off"), ("auto", "auto")):
+            saved = M.apply(cfg, {"parallel": 2, "draft": mode})
+            reopened = M.apply(saved, dict(M.settings_of(saved), parallel=4))
+            self.assertEqual(M.settings_of(reopened)["draft"], mode)
+            self.assertEqual(M.flag(reopened["args"], "--drafting"), flag)
+            self.assertEqual(reopened["installer"]["drafting"], flag)
+            self.assertEqual(reopened["args"].count("--drafting"), 1)
+            self.assertEqual(M.flag(reopened["args"], "--parallel"), "4")
+        for slots in (2, 8, 16):
+            saved = (M.apply(cfg, {"parallel": slots}) if slots <= 8 else
+                     {**cfg, "args": cfg["args"] + ["--parallel", str(slots)]})
+            for edit in ({"prefill_chunk": 512}, {"parallel": slots, "prefill_chunk": 512}):
+                updated = M.apply(saved, edit)
+                self.assertEqual(M.settings_of(updated)["parallel"], slots)
+                self.assertEqual(updated["args"].count("--parallel"), 1)
+                self.assertEqual(M.flag(updated["args"], "--drafting"), "auto")
+            self.assertEqual(M.settings_of(M.apply(saved, {"parallel": 1}))["parallel"], 1)
+            for invalid in (0, 9, 17, None, True, 1.5, "invalid"):
+                with self.assertRaisesRegex(ValueError, "Answers at once"):
+                    M.apply(saved, {"parallel": invalid})
+
+    def test_nemochonk_launcher_keeps_concurrency_and_drafting(self):
+        import maya
+        from types import SimpleNamespace
+        a = SimpleNamespace(parallel=4, no_vision=True)
+        pc = {"backend": "cuda", "gpus": [{"index": 0}]}
+        maya.check_parallel(a, "nemochonk")
+        with mock.patch.object(maya, "ROOT", self.d), mock.patch.object(maya, "write_run_script"), \
+                mock.patch.object(maya, "keep_config_backups"), \
+                mock.patch.object(maya, "nemochonk_engine_flags", return_value=set()):
+            def setup():
+                path = maya.write_config_nemochonk(a, pc, None, self.d / "nc.gguf", self.d, 32768, "auto",
+                                                    "mtp", self.d, self.d, None, {})
+                return maya.read_json(path)
+
+            cfg = setup()
+            self.assertEqual(maya.parallel_of(cfg), 4)
+            a.parallel = None
+            self.assertEqual(maya.parallel_of(setup()), 4)
+            a.parallel = 2
+            cfg = setup()
+            self.assertEqual(maya.parallel_of(cfg), 2)
+            self.assertEqual(cfg["args"].count("--parallel"), 1)
+            for mode in ("off", "mtp", "on", "lookup", "mtp+lookup", "auto"):
+                put, why = maya.set_drafting(cfg, mode)
+                self.assertIsNone(why)
+                self.assertIsNotNone(put)
+                self.assertEqual(M.flag(cfg["args"], "--drafting"), mode)
+                self.assertEqual(cfg["args"].count("--drafting"), 1)
+                self.assertEqual(maya.parallel_of(cfg), 2)
+
     def test_glm_read(self):
         s = M.settings_of(M.read(glm_cfg(self.d)))
         self.assertEqual(s, {"context": 131072, "gpus": [0, 1], "env": {"MAYA_GLM_RAM_HEADROOM_GB": "4"}, "ablate": False,
@@ -478,12 +540,26 @@ class Settings(unittest.TestCase):
         self.assertEqual(M.settings_of(f16)["kv"], "f16")
         back = M.apply(f16, {"kv": "int8"})                            # (the setup's own name for Q8_0)
         self.assertEqual((M.flag(back["args"], "--kv"), M.settings_of(back)["kv"]), ("q8", "q8"))
-        for bad, why in (({"kv": "q4_0"}, "KV cache"), ({"parallel": 2}, "one request at a time"),
+        for bad, why in (({"kv": "q4_0"}, "KV cache"),
                          ({"context": 2000000}, "Context size")):
             with self.assertRaises(ValueError, msg=str(bad)) as e:
                 M.apply(cfg, bad)
             self.assertIn(why, str(e.exception))
         self.assertEqual(M.flag(M.apply(cfg, {"context": 262144})["args"], "--max-context"), "262144")
+
+    def test_qwen4_external_mtp_drafter_counts_as_mtp(self):
+        """A Qwen4 config whose model file has no MTP block but names one by --mtp FILE (FITQ base + the Q8_0 drafter):
+        Drafting offers MTP, and a save writes --drafting mtp."""
+        cfg = M.read(self.qwen4_cfg())
+        mtp = self.d / "mtp.gguf"
+        mtp.write_bytes(b"x" * 100)
+        cfg = {**cfg, "args": cfg["args"] + ["--mtp", str(mtp)]}
+        self.assertTrue(M.qwen4moe_has_mtp(cfg))
+        self.assertIn("mtp", M.choices(cfg)["draft"])
+        m = M.apply(cfg, {"draft": "mtp"})
+        self.assertEqual(M.flag(m["args"], "--drafting"), "mtp")
+        self.assertEqual(M.settings_of(m)["draft"], "mtp")
+        self.assertIsNone(M.qwen4moe_has_mtp(M.read(self.qwen4_cfg())))      # (no --mtp, unreadable model: unknown)
 
     def test_qwen4_a_pc_with_no_gpu_saves_its_config(self):
         """A PC with no GPU the engine computes on: the setup writes gpu: [] (maya.write_config_qwen4moe), so its config
@@ -1155,21 +1231,41 @@ class Settings(unittest.TestCase):
         M._trained.clear()
 
     def test_installs_the_setup_no_longer_lists_are_still_listed(self):
-        """v1.1.34: unsloth's UD-Q4_K_XL (gguf-q4) and GLM's EXL3-sc_4.10bpw are out of the setup's pickers; a config of
-        either is listed, shown and settable on the Models page as before."""
+        """Unlisted 1017 third-party GGUFs and GLM's EXL3-sc_4.10bpw are out of the setup's pickers; existing configs
+        of them remain listed, shown and settable on the Models page as before."""
         g = glm_cfg(self.d, name="maya-exl3-sc_4.10bpw.json",
                     installer={"models_dir": str(self.d), "quant": "EXL3-sc_4.10bpw", "written": "2026-10-20 09:00"})
-        ds = ds4_cfg(self.d, name="maya-gguf-q4.json", quant="gguf-q4")
+        ds_cases = [("maya-gguf-q4.json", "gguf-q4", "UD-Q4_K_XL", "DeepSeek V4.1 · UD-Q4_K_XL"),
+                    ("maya-gguf-q8.json", "gguf-q8", "UD-Q8_K_XL", "DeepSeek V4.1 · UD-Q8_K_XL"),
+                    ("maya-gguf-iq1_m.json", "gguf-iq1_m", "UD-IQ1_M", "DeepSeek V4.1 · UD-IQ1_M"),
+                    ("maya-abliterated-128g.json", "abliterated-128g", "orcarouter Abliterated Mix-128G",
+                     "DeepSeek V4.1 · orcarouter Abliterated Mix-128G"),
+                    ("maya-abliterated-256g.json", "abliterated-256g", "orcarouter Abliterated Mix-256G",
+                     "DeepSeek V4.1 · orcarouter Abliterated Mix-256G"),
+                    ("maya-deepseek-1214-ud-iq1_s.json", "1214-gguf-iq1_s", "unsloth UD-IQ1_S",
+                     "DeepSeek V4.1 1214 · unsloth UD-IQ1_S"),
+                    ("maya-deepseek-1214-ud-q2_k_xl.json", "1214-gguf-q2_k_xl", "unsloth UD-Q2_K_XL",
+                     "DeepSeek V4.1 1214 · unsloth UD-Q2_K_XL"),
+                    ("maya-deepseek-1214-ud-iq3_xxs.json", "1214-gguf-iq3_xxs", "unsloth UD-IQ3_XXS",
+                     "DeepSeek V4.1 1214 · unsloth UD-IQ3_XXS"),
+                    ("maya-deepseek-1214-ud-iq3_s.json", "1214-gguf-iq3_s", "unsloth UD-IQ3_S",
+                     "DeepSeek V4.1 1214 · unsloth UD-IQ3_S"),
+                    ("maya-deepseek-1214-ud-q3_k_xl.json", "1214-gguf-q3_k_xl", "unsloth UD-Q3_K_XL",
+                     "DeepSeek V4.1 1214 · unsloth UD-Q3_K_XL")]
+        ds_paths = [ds4_cfg(self.d, name=n, quant=q) for n, q, _, _ in ds_cases]
         with mock.patch.object(M, "machine_gpus", return_value=[]):
             out = M.listing(self.d, None)
         by = {m["file"]: m for m in out["models"]}
-        self.assertEqual(by[ds.name]["quant"], "UD-Q4_K_XL")
         self.assertEqual(by[g.name]["quant"], "EXL3-sc_4.10bpw")
-        self.assertTrue(by[ds.name]["ok"] and by[g.name]["ok"])
-        cfg = M.read(ds)
-        self.assertEqual(M.settings_of(cfg)["context"], 65536)
-        self.assertEqual(M.apply(cfg, {"context": 131072})["args"][cfg["args"].index("--max-context") + 1], "131072")
-        self.assertEqual(M.maya_quants.config_label(cfg), "DeepSeek V4.1 · UD-Q4_K_XL")
+        self.assertTrue(by[g.name]["ok"])
+        for (name, _, want_q, want_label), p in zip(ds_cases, ds_paths):
+            self.assertEqual(by[name]["quant"], want_q)
+            self.assertTrue(by[name]["ok"])
+            cfg = M.read(p)
+            self.assertEqual(M.settings_of(cfg)["context"], 65536)
+            self.assertEqual(M.apply(cfg, {"context": 131072})["args"][cfg["args"].index("--max-context") + 1], "131072")
+            self.assertEqual(M.maya_quants.config_label(cfg), want_label)
+            self.assertIsNotNone(M.maya_quants.retired_notice(cfg))
 
     def test_the_qwen_models_label(self):
         """The CYBER-FROST config's quant shows as Q5_K_M beside the model's name the page writes from model_name; the
@@ -1817,6 +1913,31 @@ class Ablate(unittest.TestCase):
         self.assertFalse(M.choices(cfg)["ablate"]["available"])
         self.assertEqual(M.choices(cfg)["ablate"]["why"], "not available for this model")
         self.assertNotIn("--ablate", M.ablate_args(cfg, list(cfg["args"])))
+
+    def test_nemochonk_ablate(self):
+        cfg = {
+            "exe": str(self.d / "maya-nemochonk"),
+            "backend": "hip",
+            "gpu": [0, 1],
+            "args": ["--serve", "--backend", "hip", "--model", str(self.d / "nc.gguf"),
+                     "--max-context", "32768", "--kv", "f16", "--gpus", "0,1", "--drafting", "auto"],
+            "installer": {"family": "nemochonk", "quant": "NemoChonk-Nano-95B-A7B-Preview-Maya-L",
+                          "nemochonk_quant": "maya-l", "mtp": "builtin", "drafting": "auto"},
+        }
+        self.assertFalse(M.choices(cfg)["ablate"]["available"])
+        self.assertIn("no refusal direction", M.choices(cfg)["ablate"]["why"])
+        f = self.d / "NemoChonk-Nano-95B-A7B-Preview-refusal-direction.gguf"
+        f.write_bytes(b"GGUF")
+        cfg["ablate"] = {"file": str(f), "model": "NemoChonk-Nano-95B-A7B-Preview", "fitted_on": "Maya-L"}
+        self.assertTrue(M.choices(cfg)["ablate"]["available"])
+        cfg["args"] = M.ablate_args(cfg, list(cfg["args"]))
+        self.assertEqual(M.flag(cfg["args"], "--ablate"), str(f))
+        self.assertEqual(M.flag(cfg["args"], "--ablate-default"), "off")
+        on = M.apply(cfg, {"ablate": True})
+        self.assertTrue(on["ablate"]["default"])
+        self.assertTrue(M.settings_of(on)["ablate"])
+        self.assertEqual(M.flag(on["args"], "--ablate-default"), "off")
+        self.assertFalse(M.settings_of(M.apply(on, {"ablate": False}))["ablate"])
 
 
 if __name__ == "__main__":

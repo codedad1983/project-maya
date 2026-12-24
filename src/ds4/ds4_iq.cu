@@ -4,6 +4,7 @@
 #include <maya/kernels/rdna_wmma.hpp>
 #endif
 #include "ds4_iq.cuh"
+#include "maya/kernels/dp4a.hpp"
 #include "ds4_iq1_codes.hpp"
 #include "ds4_iq_dn_pair.hpp"
 #include "ds4_par_exp.h"
@@ -677,7 +678,19 @@ template <int T>
 __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, int p, const uint32_t* tab, float* w) {
     const int ib = kb & 7;
     const uint8_t* b = row + (size_t) (kQK<T> == 32 ? kb : kb >> 3) * Ty<T>::B;
-    if constexpr (T == kIQ2_XXS) {
+    if constexpr (T == kMXFP4) {
+        static constexpr signed char kMxLut[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        const uint32_t e = b[0];
+        const float dl = __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+        const int b0 = (p & 1) * 8, hn = p >> 1;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t c = b[1 + b0 + j];
+            w[j] = (float) kMxLut[hn ? (c >> 4) : (c & 15u)] * dl;
+        }
+        (void) ib;
+        (void) tab;
+    } else if constexpr (T == kIQ2_XXS) {
         const uint8_t* q = b + 2 + 8 * ib;
         const uint32_t a1 = ld2(q + 4);
         const uint2 g = ((const uint2*) tab)[q[p]];
@@ -946,6 +959,15 @@ __device__ __forceinline__ float lanes_sum(float v) {
     if constexpr (RW <= 8) v += hip_xor2(v);
     if constexpr (RW <= 16) v += hip_xor1(v);
 #endif
+    return v;
+#elif defined(MAYA_USE_SYCL)
+    // Intel IGC rewrites clustered permute_group_by_xor butterflies (RW > 1) into a reversed pairwise tree;
+    // __shfl_down_sync preserves the exact 16..1 reduction order on lane 0 (matching warp_sum bit for bit).
+    if constexpr (RW <= 1) v += __shfl_down_sync(0xffffffffu, v, 16);
+    if constexpr (RW <= 2) v += __shfl_down_sync(0xffffffffu, v, 8);
+    if constexpr (RW <= 4) v += __shfl_down_sync(0xffffffffu, v, 4);
+    if constexpr (RW <= 8) v += __shfl_down_sync(0xffffffffu, v, 2);
+    if constexpr (RW <= 16) v += __shfl_down_sync(0xffffffffu, v, 1);
     return v;
 #else   // (the shuffle's xor order 16 / RW .. 1, in registers on RDNA: maya_lane_xor)
 #if DS4_IQ_STRICT_FP
@@ -2706,8 +2728,39 @@ static bool mv_heads_reg_launch(const MvJob& b, int H, size_t ws, size_t xs, siz
     return false;
 }
 #endif
+// (a window of 9 to 16 columns in two launches - the first 8, then the rest - where one launch would be the 16-column
+//  kernel's: a row a warp, every column's activations read again for each row, a window of 10 tokens 28 ms where one
+//  of 8 is 18.5 on eight RTX 5060 Ti.  A column's sums are its own, whatever goes beside it: the same bits.
+//  MAYA_IQ_MV_SPLIT16=0: one launch, as before)
+static bool mv_split16() {
+    static const bool on = !(std::getenv("MAYA_IQ_MV_SPLIT16") && std::getenv("MAYA_IQ_MV_SPLIT16")[0] == '0');
+    return on;
+}
 template <int T>
 void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wide = false) {
+#if !defined(MAYA_USE_HIP)
+    if constexpr (T == kQ8_0)
+        if (wide && max_c > 8 && max_c <= 16 && mv_reg_on() && mv_split16()) {
+            Jobs A = J, B{};
+            int nb = 0, nb_n = 0, nb_c = 0;
+            for (int i = 0; i < nj; ++i) {
+                A.j[i].ncol = std::min(8, J.j[i].ncol);
+                if (J.j[i].ncol > 8) {
+                    MvJob b = J.j[i];
+                    b.xq += (size_t) 8 * b.k;
+                    b.xd += (size_t) 8 * (b.k / 32);
+                    b.y += (size_t) 8 * b.ycs;
+                    b.ncol -= 8;
+                    nb_n = std::max(nb_n, b.n);
+                    nb_c = std::max(nb_c, b.ncol);
+                    B.j[nb++] = b;
+                }
+            }
+            mv_nc<T>(A, nj, max_n, 8, s, wide);
+            if (nb > 0) mv_nc<T>(B, nb, nb_n, nb_c, s, wide);
+            return;
+        }
+#endif
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
 #if !defined(MAYA_USE_HIP)
     if constexpr (T == kQ8_0)
@@ -2920,6 +2973,20 @@ void mv_heads_rows_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, si
 }
 template <int T>
 void mv_heads_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, size_t ys, cudaStream_t s, bool wide = false) {
+#if !defined(MAYA_USE_HIP)
+    if constexpr (T == kQ8_0 || T == kQ6_K)
+        if (b.ncol > 8 && b.ncol <= 16 && mv_reg_on() && mv_split16()) {   // (mv_nc's two launches: the same bits)
+            MvJob a = b, c = b;
+            a.ncol = 8;
+            c.xq += (size_t) 8 * b.k;
+            c.xd += (size_t) 8 * (b.k / 32);   // (the activations' scales: one a 32 values, whatever the weights' type)
+            c.y += (size_t) 8 * b.ycs;
+            c.ncol = b.ncol - 8;
+            mv_heads_nc<T>(a, H, ws, xs, ds, ys, s, wide);
+            mv_heads_nc<T>(c, H, ws, xs, ds, ys, s, wide);
+            return;
+        }
+#endif
     if constexpr (kMvRows<T>) {
         const int nsb = b.k / 32;
         if (nsb <= 8 && b.n % 4 == 0 && mv_rows()) return mv_heads_rows_nc<T, 4>(b, H, ws, xs, ds, ys, s);
@@ -3044,6 +3111,7 @@ bool down(const Args& a, int groups, int ne_max, cudaStream_t s) {
     return true;
 }
 
+int light_rows(int max_rows) { return light_max_rows(max_rows); }
 bool light_gate_up(const SetArgs& a, cudaStream_t s) {   // (both roles' blocks whole, as for the down)
     if (a.n_exp > kLightMaxExp || !light_on() || !k_whole(a.n_embd, a.n_ff, a.tg, a.tu, a.td)) return false;
     return light_set(a, true, s);
@@ -3667,11 +3735,16 @@ static unsigned grid_for(long long items) {
     return (unsigned) std::max<long long>(1, std::min<long long>(4096, (items + kThreads - 1) / kThreads));
 }
 bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, cudaStream_t s) {
-    if (k % block_values(type) != 0 || k % 32 != 0 || n < 1 || ldd % 8 != 0 || ((uintptr_t) dst & 15) != 0)
+    const int bv = type == kMXFP4 ? 32 : block_values(type);
+    if (k % bv != 0 || k % 32 != 0 || n < 1 || ldd % 8 != 0 || ((uintptr_t) dst & 15) != 0)
         return false;
     const unsigned blocks = grid_for((long long) n * (k / 8));
 #define FR_(T) pdl_launch(f16_rows_kernel<T>, blocks, kThreads, 0, s, w, k, n, dst, ldd)
-    DS4_IQ_SWITCH_MV(type, FR_)
+    if (type == kMXFP4) {
+        FR_(kMXFP4);
+    } else {
+        DS4_IQ_SWITCH_MV(type, FR_)
+    }
 #undef FR_
     return cudaGetLastError() == cudaSuccess;
 }
