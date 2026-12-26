@@ -76,8 +76,10 @@
 #include <cstdint>
 #include <functional>
 #include <iosfwd>
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nc {
@@ -103,6 +105,28 @@ struct serve_options {
     int64_t              n_ctx          = 0;     // READY's context; 0: the backend's n_ctx
     int                  parallel       = 1;     // conversations at once: READY's multi=<n>; 1: one, no multi=
     int64_t              prefill_chunk  = 4096;   // prompt inputs per step: one PP line each, STOP looked at between
+    // Budgeted mixed scheduling (multi_round, --parallel > 1 only; opt-in, default off = legacy round).
+    // MAYA_NC_DECODE_FIRST=1: run the batched decode step before prompt chunks each round.
+    // MAYA_NC_PREFILL_BUDGET=<tokens>: per-round cap on total prompt tokens across all prompting slots
+    //   (0: unlimited/legacy); a persistent round-robin cursor keeps long prompts fair.
+    // MAYA_NC_MIXED_CHUNK=<tokens>: per-chunk cap while any slot is decoding (0: prefill_chunk).
+    // MAYA_NC_PAR_SHARE=<x>: after a round's prompt chunks the decoding slots keep going for x times as long as those
+    //   chunks took (0: one step a round; 1: equal time). Without decode_first only.
+    // The env values are read once at serve start (serve_session ctor) and override these fields when set.
+    bool                 decode_first    = false;
+    int64_t              prefill_budget  = 0;
+    int64_t              mixed_chunk     = 0;
+    double               par_share       = 0.0;
+    // --parallel: a new prompt is read while other conversations decode (MAYA_NC_PREFILL_INTERLEAVE). < 0: off (keeps
+    // the default / budgeted scheduling above); 0: chunks of prefill_chunk; n: at most n tokens a chunk while another
+    // conversation decodes. One reading conversation a turn (in turn), then interleave_rounds decode rounds at least,
+    // and more while their time is under interleave_pct % of the turn.
+    int64_t              interleave_tokens = -1;
+    int                  interleave_rounds = 1;
+    int                  interleave_pct    = 0;
+    // --parallel above 1 drafts (each conversation its own decode loop and draft policy); par_draft_max > 0
+    // (MAYA_NC_PAR_DRAFT_MAX): only while at most that many conversations decode, else plain batched steps for every one.
+    int                  par_draft_max     = 0;
     std::vector<int32_t> end_ids;                // the end set (4.4): INFO eos=
     int                  stat_every     = 8;     // a STAT line after every n-th T (0: none)
     int                  snapshots_max  = 8;     // restore points kept (0: none, a prompt is reused only from the
@@ -116,11 +140,21 @@ struct serve_options {
                                                  // last turn (-1: none)
     int                  keep_max       = 0;     // conversations set aside besides the live one (0: none; PAUSE
                                                  // keep's still is, with backend::state_io)
+    int                  keep_points    = 0;     // restore points one of them takes along (0: all)
+    bool                 keep_shared    = false; // --parallel: one list for every conversation, prefixes copied between them
     uint64_t             keep_bytes     = UINT64_MAX;  // the RAM they may hold together
     int64_t              keep_min       = 1024;  // the shortest conversation set aside (tokens)
     std::string          keep_file;              // where they are written at the end and read at the start ("": none)
     std::string          keep_key;               // the identity that file must carry (engine, model, settings)
     uint64_t             keep_file_bytes = UINT64_MAX;  // the most that file may hold
+    // MAYA_NC_PREFIX_SHARE, --parallel above 1: a prompt starts from another conversation's root
+    // point at the end of its system prompt (live or kept, busy or not) when its own state reaches less; prompt steps
+    // end at that point (so a read from 0 and a read from the point take the same steps after it), and only points
+    // read in those steps are shared (the state a read from 0 gives, bit for bit).
+    bool                 prefix_share   = false;
+    // MAYA_NC_PREFIX_WAIT, with prefix_share: a new prompt whose system prompt another conversation
+    // is reading right now waits for that read to reach the shared point, then starts from it
+    bool                 prefix_wait    = true;
     bool                 no_reuse       = false;  // every prompt is read from 0 (MAYA_NC_NO_REUSE: cold measurements;
                                                  // state, restore points and kept conversations are still kept)
     int                  logprobs_max   = 20;    // INFO logprobs: the most LP alternatives (0: no LP lines, a
@@ -157,8 +191,113 @@ struct serve_options {
     std::string vision_off;           // why a --mmproj this start was given leaves pictures off
     int         vision_threads = 0;   // CPU threads for vision tower (0: backend's)
     int         vision_gpu     = -1;  // >= 0: run vision tower on demand on this GPU
+    uint64_t    vision_cache_bytes = UINT64_MAX;  // UINT64_MAX: auto from host RAM / MAYA_NC_VISION_CACHE_MIB; 0: off
     std::vector<float> image_break_embd;  // token_embd row for image_break (spliced at row ends)
     std::vector<float> image_end_embd;    // token_embd row for image_end (spliced at last row end)
+};
+
+// Returns true when a picture covering prompt inputs [start, start + span_len) extends past the reused KV prefix
+// and therefore still needs vision-tower embeddings; pictures with start + span_len <= reused are already in KV.
+inline bool picture_needs_encode(int64_t start, int64_t span_len, int64_t reused) {
+    return start + span_len > reused;
+}
+
+// Adaptive host RAM budget for the vision picture embedding cache when MAYA_NC_VISION_CACHE_MIB is unset:
+// 1/32 of host RAM clamped to [512 MiB, 4096 MiB] (2048 MiB fallback when host RAM is unknown).
+inline uint64_t default_vision_cache_bytes(uint64_t host_ram_bytes) {
+    constexpr uint64_t kMin      = UINT64_C(512) << 20;
+    constexpr uint64_t kMax      = UINT64_C(4096) << 20;
+    constexpr uint64_t kFallback = UINT64_C(2048) << 20;
+    if (host_ram_bytes == 0) {
+        return kFallback;
+    }
+    const uint64_t share = host_ram_bytes / 32u;
+    if (share < kMin) {
+        return kMin;
+    }
+    if (share > kMax) {
+        return kMax;
+    }
+    return share;
+}
+
+// Bounded LRU cache for encoded vision picture outputs (keyed by pixel digest).
+// Entries larger than cap_bytes (or when cap_bytes == 0) are not stored, avoiding full-cache wipes.
+template <typename T>
+class picture_lru_cache {
+  public:
+    struct entry {
+        T        value;
+        uint64_t bytes = 0;
+        uint64_t used  = 0;
+    };
+
+    explicit picture_lru_cache(uint64_t cap_bytes = UINT64_C(2048) << 20, size_t max_entries = 512)
+        : cap_bytes_(cap_bytes), max_entries_(max_entries) {}
+
+    void set_limits(uint64_t cap_bytes, size_t max_entries = 512) {
+        cap_bytes_   = cap_bytes;
+        max_entries_ = max_entries;
+        evict_to_fit(max_entries_, cap_bytes_);
+    }
+
+    uint64_t cap_bytes() const { return cap_bytes_; }
+    size_t   max_entries() const { return max_entries_; }
+    uint64_t bytes() const { return bytes_; }
+    size_t   size() const { return map_.size(); }
+
+    const T * find(const std::string & key) {
+        auto it = map_.find(key);
+        if (it == map_.end()) {
+            return nullptr;
+        }
+        it->second.used = ++clock_;
+        return &it->second.value;
+    }
+
+    bool put(const std::string & key, T value, uint64_t entry_bytes) {
+        if (cap_bytes_ == 0 || max_entries_ == 0 || entry_bytes > cap_bytes_) {
+            return false;
+        }
+        auto existing = map_.find(key);
+        if (existing != map_.end()) {
+            bytes_ -= existing->second.bytes;
+            map_.erase(existing);
+        }
+        evict_to_fit(max_entries_ - 1, cap_bytes_ - entry_bytes);
+        entry e;
+        e.value   = std::move(value);
+        e.bytes   = entry_bytes;
+        e.used    = ++clock_;
+        bytes_   += entry_bytes;
+        map_[key] = std::move(e);
+        return true;
+    }
+
+    void clear() {
+        map_.clear();
+        bytes_ = 0;
+    }
+
+  private:
+    void evict_to_fit(size_t target_entries, uint64_t target_bytes) {
+        while (!map_.empty() && (map_.size() > target_entries || bytes_ > target_bytes)) {
+            auto lru = map_.begin();
+            for (auto q = map_.begin(); q != map_.end(); ++q) {
+                if (q->second.used < lru->second.used) {
+                    lru = q;
+                }
+            }
+            bytes_ -= lru->second.bytes;
+            map_.erase(lru);
+        }
+    }
+
+    std::map<std::string, entry> map_;
+    uint64_t                     cap_bytes_   = 0;
+    size_t                       max_entries_ = 0;
+    uint64_t                     bytes_       = 0;
+    uint64_t                     clock_       = 0;
 };
 
 // --- what nc_main decides at the start (here, where test_serve reaches it) -----------------------------------------
