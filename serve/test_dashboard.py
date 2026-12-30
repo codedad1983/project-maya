@@ -273,6 +273,25 @@ class Dashboard(unittest.TestCase):
             s, _, _ = self.req("POST", path, body)
             self.assertEqual(s, 400, (path, body))
 
+    def test_apply_template(self):
+        """POST /apply-template renders messages through the loaded chat template without running inference."""
+        msgs = [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "reasoning_content": "thought", "content": "reply"},
+            {"role": "user", "content": "second"},
+        ]
+        s, _, b = self.req("POST", "/apply-template", {"messages": msgs, "reasoning_effort": "high"})
+        self.assertEqual(s, 200)
+        j = json.loads(b)
+        self.assertIsInstance(j["prompt"], str)
+        messages, tools, kw = self.svc.chat_prompt({"messages": msgs, "reasoning_effort": "high"})
+        expected = str(self.svc.template.render(messages, tools=tools, **kw))
+        self.assertEqual(j["prompt"], expected)
+        for bad in ({}, {"messages": "not-a-list"}, {"messages": 123}):
+            s, _, _ = self.req("POST", "/apply-template", bad)
+            self.assertEqual(s, 400, bad)
+
     def test_peak_decode_speed(self):
         # the Monitor's peak decode: the fastest answer since the server started, of PEAK_MIN_TOKENS tokens or more
         from serve.server import PEAK_MIN_TOKENS
@@ -604,6 +623,44 @@ class GpuMap(unittest.TestCase):
         json.dumps(m)
         eng.vram = []
         self.assertIsNone(svc.metrics()["gpu_map"])             # (an engine without VRAM lines: no card)
+
+    def test_remote_helper_has_its_own_card_even_when_both_engines_call_it_zero(self):
+        from types import SimpleNamespace
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "hi")
+        eng.proc = SimpleNamespace(pid=100)
+        eng.part = SimpleNamespace(pid=200, poll=lambda: None)
+        eng.helper_mode = True
+        eng.vram = [self.r, dict(self.r, dev=1, pci="0000:02:00")]
+        row = self.gm.parse(f"VRAM dev=0 pci=00000000:C5:00.0 total={24 * GB} free={12 * GB} helper={8 * GB}")
+        eng.helper_vram = row
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cards = [self.card(24 * GB, {100: 23 * GB}), self.card(24 * GB, {}, index=1, pci="0000:02:00"),
+                 dict(index=2, name="helper", pci="0000:c5:00", total=24 * GB, used=13 * GB,
+                      procs={200: 9 * GB, 300: 3 * GB})]
+        svc.telemetry = SimpleNamespace(snapshot=lambda: {"now": {"vram": cards}, "history": {}, "static": {}})
+        a, b, h = svc.metrics()["gpu_map"]
+        self.assertEqual((a["parts"]["helper"], b["parts"]["helper"]), (0, 0))
+        self.assertEqual((h["index"], h["name"], h["parts"]["helper"]), (2, "helper", 8 * GB))
+        self.assertEqual((h["free"], h["parts"]["other"], h["parts"]["rest"]), (11 * GB, 3 * GB, 2 * GB))
+        self.assertEqual((len(eng.vram), row["dev"]), (2, 0))  # snapshots don't change either engine's report
+        self.assertEqual(len(svc._gpu_map([])), 3)  # start's measurement works without NVML
+        eng.vram.append(row)                   # the lead already forwards the helper's local dev=0
+        self.assertEqual(svc.metrics()["gpu_map"], [a, b, h])
+        eng.vram.pop()
+        eng.helper_vram = None
+        legacy = svc.metrics()["gpu_map"]
+        self.assertEqual(len(legacy), 3)
+        self.assertEqual(legacy[-1]["parts"]["helper"], 0)  # no guesses from process memory
+        self.assertEqual(len(svc._gpu_map(cards[:2])), 2)
+        eng.helper_mode = False
+        self.assertEqual(len(svc.metrics()["gpu_map"]), 2)
+        eng.helper_mode = True
+        del eng.helper_vram
+        self.assertEqual(len(svc.metrics()["gpu_map"]), 2)  # a different engine without helper VRAM reporting
+        eng.helper_vram = row
+        eng.part.poll = lambda: 1
+        self.assertEqual(len(svc.metrics()["gpu_map"]), 2)
 
     def test_apu_shared_memory_totals_add_up_without_blaming_other_programs(self):
         # Sun's Gorgon Halo APU: engine's VRAM line may report the 512 MiB carve-out while its expert pool lives in
@@ -1122,7 +1179,7 @@ console.log(JSON.stringify(out));""")
         self.assertEqual([(lv["id"], lv["name"]) for lv in got["levels"]], [("none", "Off"), ("high", "High")])
         self.assertEqual((got["dflt"], got["key"], got["fastest"]), ("high", "sampling_hy4", "none"))
         self.assertEqual(sorted(got["titles"]), ["high", "none"])
-        self.assertEqual(got["titles"]["none"], "No thinking: it answers right away (Hy4's no_think)")
+        self.assertEqual(got["titles"]["none"], "No thinking: it answers right away (Hy4.1-Flash's no_think)")
         self.assertEqual(got["nearest"], ["none", None, None, "high", "high", "high", "high"])   # (None: its default, High)
         self.assertEqual(len(got["pills"]), 2)
         self.assertEqual((got["name"], got["logo"], got["catalogLogo"]),
@@ -1813,6 +1870,14 @@ console.log(JSON.stringify({
   tipCpu: mon.tierTip({vram_hit: 0.1}, {engine_kind: "nemochonk", backend: "cpu"}),
   tipGpu: mon.tierTip({vram_hit: 0.2}, {engine_kind: "nemochonk", backend: "hip"}),
   cpuFacts, hipFacts, fourChats, noHead, autoLong, liveCustom, liveTail, measured,
+  mistralFam: st.setFamily("mistral-5-nano"),
+  mistralThinking: st.THINKING.slice(),
+  mistralKey: (st.S.health = {model: "mistral-5-nano"}, st.prefsKey()),
+  mistralNoOffOverride: (st.setFamily("mistral-5-nano", ["none", "low", "high", "max"]), st.THINKING.slice()),
+  mistral50Fam: st.familyOf("mistral-50"),
+  mistral5LargeFam: st.familyOf("mistral-5-large"),
+  glmHealthIgnored: (st.setFamily("glm-5.3-flash", ["low", "high", "max"]), st.THINKING.slice()),
+  glmThinking: (st.setFamily("glm-5.3-flash"), st.THINKING.slice()),
 }));""", fields=True)
         self.assertEqual(got["name"], "NemoChonk Nano 95B-A7B")
         self.assertEqual(got["shortName"], "NemoChonk Nano 95B")
@@ -1857,6 +1922,108 @@ console.log(JSON.stringify({
         self.assertEqual(got["fourChats"]["delta"], 4 * 11520 * 32768 / 2**30)
         self.assertEqual(got["noHead"], 2 * 8 * 2560)
         self.assertEqual(got["autoLong"], 2 * 9 * (544 + 256))
+        self.assertEqual(got["mistralFam"], "nemochonk")
+        self.assertEqual(got["mistralThinking"], ["low", "high", "max"])
+        self.assertEqual(got["mistralKey"], "sampling_nemochonk")
+        self.assertEqual(got["mistralNoOffOverride"], ["low", "high", "max"])
+        self.assertNotEqual(got["mistral50Fam"], "nemochonk")
+        self.assertNotEqual(got["mistral5LargeFam"], "nemochonk")
+        self.assertEqual(got["glmHealthIgnored"], ["none", "low", "high", "max"])
+        self.assertEqual(got["glmThinking"], ["none", "low", "high", "max"])
+
+    def test_chat_live_speed_helpers_and_sidebar_dedup(self):
+        # Chat view live decode speed: liveSpeedText during streaming, finalSpeedText after completion, and
+        # StatusCard plain-mode deduplication while the active chat is already showing the live rate.
+        got = self.node("""
+const cv = await import(web + "/chat-view.js");
+const sb = await import(web + "/sidebar.js");
+const live = {
+  readingPct: cv.liveSpeedText({text: "", reasoning: ""}, {live: {state: "reading", prompt_read: 400, prompt_total: 1000}}, true),
+  readingNoTotal: cv.liveSpeedText({text: "", reasoning: ""}, {live: {state: "reading", prompt_read: 0, prompt_total: 0}}, true),
+  readingMissingTotal: cv.liveSpeedText({text: "", reasoning: ""}, {live: {state: "reading"}}, true),
+  readingAfterText: cv.liveSpeedText({text: "hi", reasoning: ""}, {live: {state: "reading", prompt_read: 50, prompt_total: 100}}, true),
+  readingAfterReasoning: cv.liveSpeedText({text: "", reasoning: "hmm"}, {live: {state: "reading", prompt_read: 50, prompt_total: 100}}, true),
+  genSingle: cv.liveSpeedText({text: "hi"}, {live: {state: "generating", tok_s: 42.84, active: 1}}, true),
+  genParallel: cv.liveSpeedText({text: "hi"}, {live: {state: "generating", tok_s: 61.5, active: 3}}, true),
+  genZero: cv.liveSpeedText({text: "hi"}, {live: {state: "generating", tok_s: 0, active: 1}}, true),
+  genMissing: cv.liveSpeedText({text: "hi"}, {live: {state: "generating", active: 1}}, true),
+  notStreaming: cv.liveSpeedText({text: "hi"}, {live: {state: "generating", tok_s: 42.8, active: 1}}, false),
+  idleStreaming: cv.liveSpeedText({text: ""}, {live: {state: "idle"}}, true),
+  nullMetrics: cv.liveSpeedText({text: ""}, null, true),
+};
+const fin = {
+  timings: cv.finalSpeedText({timings: {predicted_per_second: 42.84}}),
+  metaFallback: cv.finalSpeedText({meta: "120 tokens · 31.4 tok/s · Read 40 new prompt tokens in 0.2 s"}),
+  metaComma: cv.finalSpeedText({meta: "500 tokens · 1,234.5 tok/s"}),
+  stoppedWithTimings: cv.finalSpeedText({timings: {predicted_per_second: 18.26}, stopped: true}),
+  stoppedWithMeta: cv.finalSpeedText({meta: "80 tokens · 24.0 tok/s · Stopped", stopped: true}),
+  stoppedNoTimings: cv.finalSpeedText({meta: "Stopped", stopped: true}),
+  missingTimings: cv.finalSpeedText({meta: "120 tokens"}),
+  zeroTimings: cv.finalSpeedText({timings: {predicted_per_second: 0}}),
+  emptyObj: cv.finalSpeedText({}),
+};
+const findStatus = (node) => {
+  if (!node || typeof node !== "object") return "";
+  if (node.props && typeof node.props.class === "string" && node.props.class.startsWith("status status--")) {
+    const ch = Array.isArray(node.props.children) ? node.props.children : [node.props.children];
+    return ch.filter((x) => typeof x === "string").join("");
+  }
+  const ch = node.props && node.props.children;
+  for (const c of Array.isArray(ch) ? ch : [ch]) {
+    const r = findStatus(c);
+    if (r) return r;
+  }
+  return "";
+};
+const c1 = {id: "c1", messages: []}, c2 = {id: "c2", messages: []};
+st.S.conn = "ok";
+st.S.health = {model: "glm-5.3-flash", max_context: 32768};
+st.S.metrics = {live: {state: "generating", tok_s: 42.8, active: 1,
+                       requests: [{id: "r1", state: "generating", tok_s: 42.8}]}};
+const card = (view, current, busy) => {
+  st.S.view = view; st.S.current = current; st.S.busy = busy;
+  return findStatus(sb.StatusCard());
+};
+const side = {
+  activeChatBusy: card("chat", c1, {chat: c1}),
+  otherChatBusy: card("chat", c2, {chat: c1}),
+  modelsBusy: card("models", c1, {chat: c1}),
+  chatIdleExternal: card("chat", c1, null),
+  monitorBusy: card("monitor", c1, null),
+};
+st.S.metrics = {live: {state: "reading", prompt_read: 50, prompt_total: 100,
+                       requests: [{id: "r1", state: "reading", prompt_read: 50, prompt_total: 100}]}};
+side.activeChatReading = card("chat", c1, {chat: c1});
+side.modelsReading = card("models", c1, {chat: c1});
+console.log(JSON.stringify({live, fin, side}));""")
+        self.assertEqual(got["live"]["readingPct"], "Reading prompt · 40%")
+        self.assertEqual(got["live"]["readingNoTotal"], "Reading prompt\u2026")
+        self.assertEqual(got["live"]["readingMissingTotal"], "Reading prompt\u2026")
+        self.assertEqual(got["live"]["readingAfterText"], "")
+        self.assertEqual(got["live"]["readingAfterReasoning"], "")
+        self.assertEqual(got["live"]["genSingle"], "42.8 tok/s")
+        self.assertEqual(got["live"]["genParallel"], "61.5 tok/s · 3 at once")
+        self.assertEqual(got["live"]["genZero"], "")
+        self.assertEqual(got["live"]["genMissing"], "")
+        self.assertEqual(got["live"]["notStreaming"], "")
+        self.assertEqual(got["live"]["idleStreaming"], "")
+        self.assertEqual(got["live"]["nullMetrics"], "")
+        self.assertEqual(got["fin"]["timings"], "42.8 tok/s")
+        self.assertEqual(got["fin"]["metaFallback"], "31.4 tok/s")
+        self.assertEqual(got["fin"]["metaComma"], "1,234.5 tok/s")
+        self.assertEqual(got["fin"]["stoppedWithTimings"], "18.3 tok/s · Stopped")
+        self.assertEqual(got["fin"]["stoppedWithMeta"], "24.0 tok/s · Stopped")
+        self.assertEqual(got["fin"]["stoppedNoTimings"], "Stopped")
+        self.assertEqual(got["fin"]["missingTimings"], "")
+        self.assertEqual(got["fin"]["zeroTimings"], "")
+        self.assertEqual(got["fin"]["emptyObj"], "")
+        self.assertEqual(got["side"]["activeChatBusy"], "Writing")
+        self.assertEqual(got["side"]["otherChatBusy"], "Writing · 42.8 tok/s")
+        self.assertEqual(got["side"]["modelsBusy"], "Writing · 42.8 tok/s")
+        self.assertEqual(got["side"]["chatIdleExternal"], "Writing · 42.8 tok/s")
+        self.assertEqual(got["side"]["monitorBusy"], "Writing")
+        self.assertEqual(got["side"]["activeChatReading"], "Reading")
+        self.assertEqual(got["side"]["modelsReading"], "Reading · 50%")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,10 @@
 """serve/mixed_gpus.py: the two-GPU mode's config switch (on by itself where found), its arguments, and its fallback to one GPU."""
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mixed_gpus as MG  # noqa: E402
@@ -22,6 +24,31 @@ class Base:
 
 
 class TestMixedGpus(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "pread"), "Linux remote helper")
+    def test_ds4_helper_vram_is_from_this_start_only(self):
+        class Lead(Base):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.info = {}
+
+        cls = MG.engine_class(Lead, lambda pid: None)
+        mixed = {"engine": "maya-ds4", "mode": "helper", "exe": sys.executable, "gpu": 0}
+        row = b"VRAM dev=0 pci=00000000:C5:00.0 total=1000 free=200 helper=600\n"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(MG.subprocess, "Popen") as spawn:
+            log = str(Path(tmp) / "test.log")
+            for target, output, expected in ((log, row, 600), (log, b"no report\n", None),
+                                             (None, row, 600), (log, b"VRAM dev=0 pci=- helper=1\n", None)):
+                with self.subTest(log=target, output=output):
+                    def launch(*args, **kwargs):
+                        os.write(kwargs["stdout"].fileno(), output)
+                        return spawn.return_value
+
+                    spawn.side_effect = launch
+                    eng = cls("maya-ds4", ["--pack", "/p"], log=target, mixed=mixed)
+                    self.assertEqual((eng.helper_vram or {}).get("helper"), expected)
+                    if expected:
+                        self.assertEqual(eng.helper_vram["pci"], "0000:c5:00")
+
     def test_auto_where_found(self):
         real = (MG.nvidia_listed, MG.windows, MG.Path.is_file, MG.AUTO)
         try:
@@ -371,6 +398,96 @@ class TestMixedGpus(unittest.TestCase):
                             self.assertIsNone(MG.config_of(dict(cfg, mixed_gpus=False)))
                             custom = dict(cfg, mixed_gpus=True, mixed_exe="/custom/maya-nemochonk")
                             self.assertEqual(MG.config_of(custom)["exe"], "/custom/maya-nemochonk")
+
+
+
+
+class TestIssue2032GuardsAndFallback(unittest.TestCase):
+    def test_ds4_multi_gpu_helper_refused_up_front(self):
+        from unittest import mock
+        cfg = {
+            "exe": "/opt/maya/build-hip/maya-ds4",
+            "backend": "hip",
+            "gpu": [0, 1],
+            "mixed_gpus": True,
+            "mixed_mode": "helper",
+            "mixed_exe": "/opt/maya/build-cuda/maya-ds4",
+        }
+        with mock.patch.dict("os.environ", {}, clear=False), \
+             mock.patch.object(MG, "windows", return_value=False), \
+             mock.patch.object(MG, "nvidia_listed", return_value=True), \
+             mock.patch("pathlib.Path.is_file", return_value=True):
+            os.environ.pop("MAYA_DS4_RHELPER_TP", None)
+            os.environ.pop("DS4_RHELPER_TP", None)
+            why = MG.why_not(cfg)
+            self.assertIsNotNone(why)
+            self.assertIn("one GPU", why)
+            self.assertFalse(MG.auto_found(cfg))
+            self.assertIsNone(MG.config_of(cfg))
+            # Split mode on multi-GPU lead stays allowed
+            self.assertIsNone(MG.why_not(dict(cfg, mixed_mode="split")))
+            self.assertEqual(MG.config_of(dict(cfg, mixed_mode="split"))["mode"], "split")
+            # Single-GPU lead in helper mode stays allowed
+            self.assertIsNone(MG.why_not(dict(cfg, gpu=[0])))
+            self.assertEqual(MG.config_of(dict(cfg, gpu=[0]))["mode"], "helper")
+        # Multi-GPU cold helper with MAYA_DS4_RHELPER_TP=1 stays allowed
+        with mock.patch.dict("os.environ", {"MAYA_DS4_RHELPER_TP": "1"}, clear=False), \
+             mock.patch.object(MG, "windows", return_value=False), \
+             mock.patch.object(MG, "nvidia_listed", return_value=True), \
+             mock.patch("pathlib.Path.is_file", return_value=True):
+            cold_cfg = dict(cfg, mixed_helper_experts="cold")
+            self.assertIsNone(MG.why_not(cold_cfg))
+            self.assertEqual(MG.config_of(cold_cfg)["mode"], "helper")
+
+    def test_fallback_waits_for_gpu_release_when_failed_proc_already_exited(self):
+        from unittest import mock
+
+        class FakeBase:
+            init_calls = []
+
+            def __init__(self, *spawn):
+                self.init_calls.append(spawn)
+
+        waited = []
+        Mixed = MG.engine_class(FakeBase, waited.append)
+        dead_proc = mock.Mock()
+        dead_proc.pid = 424242
+        dead_proc.poll.return_value = 1
+
+        # 1) __init__ fallback path
+        def fail_start(self_obj, spawn):
+            self_obj.proc = dead_proc
+            raise MG.Unavailable("helper failed")
+
+        FakeBase.init_calls = []
+        with mock.patch.object(Mixed, "_start_mixed", fail_start):
+            obj = Mixed.__new__(Mixed)
+            obj.mixed_cfg = {"engine": "maya-ds4", "lead_backend": "hip", "mode": "helper"}
+            obj.__init__("maya-ds4", ["--serve"], "/tmp", None, {})
+        dead_proc.kill.assert_not_called()
+        self.assertEqual(waited, [424242])
+        self.assertEqual(len(FakeBase.init_calls), 1)
+
+        # 2) _use fallback path (returning from alone_for back to mixed)
+        waited.clear()
+        FakeBase.init_calls = []
+        dead_proc2 = mock.Mock()
+        dead_proc2.pid = 535353
+        dead_proc2.poll.return_value = 1
+
+        def fail_start2(self_obj, spawn):
+            self_obj.proc = dead_proc2
+            raise MG.Unavailable("helper failed on reload")
+
+        with mock.patch.object(Mixed, "_start_mixed", fail_start2), \
+             mock.patch.object(Mixed, "_end_engine", lambda self_obj: None), \
+             mock.patch.object(Mixed, "_stop_part", lambda self_obj: None):
+            obj.mixed_on = False
+            obj.alone_for = "vision"
+            obj._use(None, ("maya-ds4", ["--serve"], "/tmp", None, {}))
+        dead_proc2.kill.assert_not_called()
+        self.assertEqual(waited, [535353])
+        self.assertEqual(len(FakeBase.init_calls), 1)
 
 
 if __name__ == "__main__":

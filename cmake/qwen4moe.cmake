@@ -551,7 +551,10 @@ if(MAYA_QWEN4MOE)
       target_compile_options(q4_sycl PRIVATE -fsycl ${_q4_fp_device} -fsycl-targets=${_q4_sycl_targets}
                                              -Wdouble-promotion)  # kernel rule R10
     endif()
-    target_link_options(q4_sycl PUBLIC -fsycl -fsycl-targets=${_q4_sycl_targets} ${_q4_fp_device_link})
+    # Isolate device images per kernel so SG=8 Xe1 XMX kernels (q4s_xmx_xe1.cpp) never share a device module with
+    # SG=16 kernels such as q4s_k_probe on intel_gpu_acm_g10 (#1647).
+    target_link_options(q4_sycl PUBLIC -fsycl -fsycl-device-code-split=per_kernel
+                                       -fsycl-targets=${_q4_sycl_targets} ${_q4_fp_device_link})
     target_link_libraries(q4_sycl PUBLIC q4_core)
     if(UNIX AND NOT APPLE)
       target_link_libraries(q4_sycl PUBLIC ${CMAKE_DL_LIBS})
@@ -852,6 +855,9 @@ if(MAYA_QWEN4MOE)
               if(_w EQUAL 32)
                 add_test(NAME q4_gpu_test_multi_w32 COMMAND ${_tg} --multi-only q4tiny-split WORKING_DIRECTORY "${_q4_root}")
                 set_tests_properties(q4_gpu_test_multi_w32 PROPERTIES ENVIRONMENT "Q4_EMU_DEVICES=3" TIMEOUT 600)
+                add_test(NAME q4_gpu_test_multi_mtp_w32 COMMAND ${_tg} --multi-only --require-mtp q4tiny-sparse
+                         WORKING_DIRECTORY "${_q4_root}")
+                set_tests_properties(q4_gpu_test_multi_mtp_w32 PROPERTIES ENVIRONMENT "Q4_EMU_DEVICES=2" TIMEOUT 600)
               endif()
             endif()
           endif()

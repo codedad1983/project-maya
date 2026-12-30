@@ -57,7 +57,7 @@ MODEL_DEFAULTS = {
     # CYBER-FROST-3.8-PS: Blackfrost-AI/CYBER-FROST-3.8-BF16 generation_config.json and card - temperature 1.0, top_p
     # 0.95, top_k 20; thinking on, its template's default effort xhigh
     "qwen": ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "xhigh"),
-    # Hy4-flash: tencent/Hy4-flash generation_config.json and card ("Recommended sampling parameters") - temperature
+    # Hy4.1-Flash: tencent/Hy4.1-flash generation_config.json and card ("Recommended sampling parameters") - temperature
     # 0.9, top_p 1.0, no top-k (its -1); reasoning_effort high its template's default (no_think: direct answers)
     "hy4": ({"temperature": 0.9, "top_p": 1.0}, "high"),
     # Inkling-2-Small (maya-ik2, docs/INKLING2.md): thinkingmachines' card and files name no sampling (its
@@ -426,8 +426,9 @@ QUANTS = (
     ("ling", "maya-s", "Maya-S", "ling-3.2-air-maya-s"),
     ("ling", "maya-m", "Maya-M", "ling-3.2-air-maya-m"),
     ("ling", "maya-l", "Maya-L", "ling-3.2-air-maya-l"),
-    # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): Maya-S (IQ2 mix), Maya-M (IQ3_S), Maya-L (MXFP4 + BF16);
-    # a size is offered once tools/nemochonk/download.json lists its files.
+    # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): Maya-XS (IQ2_XXS, 8 GB tier), Maya-S (IQ2 mix), Maya-M (IQ3_S),
+    # Maya-L (MXFP4 + BF16); a size is offered once tools/nemochonk/download.json lists its files.
+    ("nemochonk", "maya-xs", "Maya-XS", "nemochonk-maya-xs"),
     ("nemochonk", "maya-s", "Maya-S", "nemochonk-maya-s"),
     ("nemochonk", "maya-m", "Maya-M", "nemochonk-maya-m"),
     ("nemochonk", "maya-l", "Maya-L", "nemochonk-maya-l"),
@@ -687,7 +688,7 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
 def family_of(cfg: dict) -> str:
     """"minimax" for a MiniMax-M3.1-Flash config (maya-mm3), "qwen" for CYBER-FROST-3.8-PS (the `maya` engine with its
     n-gram table, --ple-gguf), "qwen4moe" for Qwen4-35B-A3B (maya-qwen4moe, its GGUF read in place), "hy4" for
-    Hy4-flash (maya-hy4, whose --pack is its own), "ik2" for Inkling 2 (maya-ik2:
+    Hy4.1-Flash (maya-hy4, whose --pack is its own), "ik2" for Inkling 2 (maya-ik2:
     Inkling-2-Mini and Inkling-2-Small), "deepseek" for a
     DeepSeek-V4.1-Flash config (maya-ds4's --pack: also the configs from before the programs' names of v1.1.16), else
     "glm"."""

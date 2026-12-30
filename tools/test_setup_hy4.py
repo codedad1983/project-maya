@@ -171,6 +171,10 @@ class Manifest(unittest.TestCase):
         self.assertEqual(TABLE41["vision"], {
             "vision/mmproj-Hy4.1-Flash.gguf": [
                 784524128, "5fc9852580978978cff90a49485b3ad0d8d4daf6c8970114bcedc4e694895d44"]})
+        self.assertEqual(TABLE41["drafter"], {
+            "drafter/Hy4.1-Flash-drafter.dfly2": [
+                703016096, "364ffbb0d5e0eec7c6276dccf808f1edb1f8b9850acf97af63306253b7baa226"]})
+        self.assertEqual(TABLE41["drafter_revision"], "0c76cf2bd643eb5106d80df41575f5f74373b809")
         with with_manifest(TABLE, manifest41("b" * 40, only=None)):
             self.assertEqual([k for k in maya.HY41_QUANTS if maya.hy4_published(k)],
                              ["41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l"])
@@ -192,7 +196,10 @@ class Manifest(unittest.TestCase):
             self.assertEqual(v["name"], "mmproj-Hy4.1-Flash.gguf")
             self.assertEqual(maya.file_url(v, "mmproj-Hy4.1-Flash.gguf"), base + "vision/mmproj-Hy4.1-Flash.gguf")
             self.assertIsNone(maya.hy4_mtp_entry(quant="41-maya-xs"))
-            self.assertIsNone(maya.hy4_dfly2_entry("41-maya-xs"))
+            dr = maya.hy4_dfly2_entry("41-maya-xs")
+            self.assertEqual((dr["name"], dr["folder"], dr["shared"], dr["published"], dr["revision"]),
+                             ("Hy4.1-Flash-drafter.dfly2", "drafter", True, True,
+                              "0c76cf2bd643eb5106d80df41575f5f74373b809"))
 
     def test_hy41_xs_8gb_layout(self):
         """Hy4.1-Flash Maya-XS 8GB layout is published, renames .gguf_file to .gguf, and auto-selects on 8 GB GPUs."""
@@ -1959,6 +1966,44 @@ class Drafts(unittest.TestCase):
         self.assertAlmostEqual(maya.hy4_config_need_gib("maya-xs", "standard", 32768, dfly2=True),
                                base + maya.hy4_dfly2_gib("maya-xs"), places=6)
 
+    def test_hy41_shared_dfly2_drafter(self):
+        """Hy4.1-Flash shares one DFly2.1 drafter across XS/S/M/L, pinned to the live HF revision and hard-linked."""
+        pinned = "0c76cf2bd643eb5106d80df41575f5f74373b809"
+        for q in ("41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l"):
+            e = maya.hy4_dfly2_entry(q)
+            self.assertEqual((e["repo"], e["folder"], e["name"], e["shared"], e["published"], e["revision"]),
+                             (TABLE41["repo"], "drafter", "Hy4.1-Flash-drafter.dfly2", True, True, pinned))
+            self.assertEqual(maya.file_url(e, "Hy4.1-Flash-drafter.dfly2"),
+                             f"https://huggingface.co/{TABLE41['repo']}/resolve/{pinned}/drafter/Hy4.1-Flash-drafter.dfly2")
+            self.assertEqual(e["files"]["Hy4.1-Flash-drafter.dfly2"], 703016096)
+            self.assertAlmostEqual(maya.hy4_dfly2_gib(q), (703016096 + maya.HY4_DFLY2_EXTRA) / 2**30, places=6)
+        base41 = maya.hy4_config_need_gib("41-maya-xs", "standard", 32768)
+        self.assertAlmostEqual(maya.hy4_config_need_gib("41-maya-xs", "standard", 32768, dfly2=True),
+                               base41 + maya.hy4_dfly2_gib("41-maya-xs"), places=6)
+        rev = "f" * 40
+        man41 = json.loads(json.dumps(TABLE41))
+        man41["drafter_revision"] = rev
+        blob = b"hy41-dfly21-drafter"
+        sha = hashlib.sha256(blob).hexdigest()
+        man41["drafter"] = {"drafter/Hy4.1-Flash-drafter.dfly2": [len(blob), sha]}
+        with with_manifest(TABLE, man41):
+            for q in ("41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l"):
+                e = maya.hy4_dfly2_entry(q)
+                self.assertEqual((e["revision"], e["published"]), (rev, True))
+                self.assertEqual(maya.file_url(e, "Hy4.1-Flash-drafter.dfly2"),
+                                 f"https://huggingface.co/{TABLE41['repo']}/resolve/{rev}/drafter/Hy4.1-Flash-drafter.dfly2")
+            with tempfile.TemporaryDirectory() as td:
+                models = Path(td)
+                xs_dir = models / "Hy4.1-Flash-Maya-XS"
+                s_dir = models / "Hy4.1-Flash-Maya-S"
+                xs_dir.mkdir()
+                s_dir.mkdir()
+                (xs_dir / "Hy4.1-Flash-drafter.dfly2").write_bytes(blob)
+                with patch.object(maya, "offer_download", side_effect=AssertionError("should hard-link, not download")):
+                    got = maya.hy4_dfly2_step(args(), s_dir, "41-maya-s", models)
+                self.assertEqual(got, s_dir / "Hy4.1-Flash-drafter.dfly2")
+                self.assertEqual(got.read_bytes(), blob)
+
     def test_dfly2_where_only_it_fits(self):
         # a 12 GB card: no room for the block, room for the DFly2 drafter - packed, --dfly2, drafting on
         c, text, cmd = self.set_up(12, published=True, dfly=True)
@@ -2010,9 +2055,11 @@ class Drafts(unittest.TestCase):
         c3, _, _ = self.set_up(32, dfly=True, no_speed_calibration=True)
         self.assertEqual(c3["installer"]["speed_calibration"]["skipped"], "chosen")
         self.assertFalse(maya.needs_speed_calibration(c3))
-        # two cards: the drafter is not taken, nothing to measure
+        # two cards: both drafters fit and are packed for engine auto selection
         c4, _, cmd = self.set_up(32, dfly=True, gpus=2)
-        self.assertEqual(cmd[cmd.index("--drafter") + 1], "none")
+        self.assertEqual((cmd[cmd.index("--mtp") + 1], cmd[cmd.index("--drafter") + 1]), (MTP_Q3K_FILE, DFLY_FILE))
+        self.assertTrue(c4["installer"]["dfly2"])
+        self.assertTrue(maya.hy4_both_drafters(c4) and maya.hy4_engine_drafting(c4))
         self.assertFalse(maya.needs_speed_calibration(c4))
 
     def test_by_name(self):
@@ -2067,15 +2114,122 @@ class Drafts(unittest.TestCase):
             self.assertFalse(maya.needs_speed_calibration(out))
 
     def test_dfly2_not_where_it_cannot_run(self):
-        # no room for the drafter either, or two cards (the engine runs it with its layers on one GPU): not taken, said
+        # no room for the drafter: not taken, said; two cards where VRAM fits: packed and enabled
         c, text, cmd = self.set_up(12, published=True, dfly=True, dfly_gib=5.0)
         self.assertEqual(cmd[cmd.index("--drafter") + 1], "none")
         self.assertNotIn("--dfly2", c["args"])
         self.assertIn("; the DFly2 drafter needs about 5.0 GB", text)
         c, text, cmd = self.set_up(12, published=True, dfly=True, gpus=2)
-        self.assertEqual(cmd[cmd.index("--drafter") + 1], "none")
-        self.assertNotIn("--dfly2", c["args"])
-        self.assertIn("the DFly2 drafter runs on one GPU for now (this PC: 2)", text)
+        self.assertEqual(cmd[cmd.index("--drafter") + 1], DFLY_FILE)
+        self.assertTrue(c["installer"]["dfly2"])
+        self.assertEqual(draft_flag(c), "auto")
+
+    def test_dfly2_heterogeneous_3gpu_layersplit(self):
+        # Mocked heterogeneous 3-GPU rig (4090 24 GB + 4080 16 GB + 2080 Ti 11 GB) with Hy4.1-Flash:
+        # hy4_dfly2_step runs, packs Hy4.1-Flash-drafter.dfly2 into hy4.txt, counts shadow KV VRAM,
+        # and emits --dfly2 (with --drafting dfly2) or --drafting auto (default).
+        man41 = json.loads(json.dumps(TABLE41))
+        man41["revision"] = "a" * 40
+        body41 = {}
+        def _mk(files, seed):
+            for idx, nm in enumerate(list(files)):
+                raw = bytes([seed + idx]) * (1000 + seed)
+                body41[nm] = raw
+                files[nm] = [len(raw), hashlib.sha256(raw).hexdigest()]
+        _mk(man41["quants"]["Hy4.1-Flash-Maya-XS"]["files"], 11)
+        if "layouts" in man41["quants"]["Hy4.1-Flash-Maya-XS"] and "8gb" in man41["quants"]["Hy4.1-Flash-Maya-XS"]["layouts"]:
+            _mk(man41["quants"]["Hy4.1-Flash-Maya-XS"]["layouts"]["8gb"]["files"], 12)
+        _mk(man41["ngram"], 13)
+        if "engram_scales" in man41:
+            _mk(man41["engram_scales"], 14)
+        dfly_blob = b"hy41-dfly21-hetero"
+        dfly_sha = hashlib.sha256(dfly_blob).hexdigest()
+        dfly_name = "Hy4.1-Flash-drafter.dfly2"
+        man41["drafter_revision"] = "b" * 40
+        man41["drafter"] = {"drafter/" + dfly_name: [len(dfly_blob), dfly_sha]}
+        gpus = [
+            {"index": 0, "name": "NVIDIA GeForce RTX 4090", "vram_gb": 24.0, "arch": "89"},
+            {"index": 1, "name": "NVIDIA GeForce RTX 4080", "vram_gb": 16.0, "arch": "89"},
+            {"index": 2, "name": "NVIDIA GeForce RTX 2080 Ti", "vram_gb": 11.0, "arch": "75"},
+        ]
+        pc = {"os": "linux", "backend": "cuda", "gpus": gpus, "vram_gb": 51.0, "ram_gb": 64.0}
+        # Shadow KV VRAM must be strictly positive on 3 GPUs and zero on 1 GPU.
+        sh1 = maya.hy4_dfly2_shadow_kv_gib(65536, "f16", parallel=1, gpus=1)
+        sh3 = maya.hy4_dfly2_shadow_kv_gib(65536, "f16", parallel=1, gpus=3)
+        self.assertEqual(sh1, 0.0)
+        self.assertAlmostEqual(sh3, 5 * 65536 * 1152 / 2**30, places=6)
+        base_need = maya.hy4_config_need_gib("41-maya-xs", "standard", 65536, dfly2=True, gpus=1)
+        mgpu_need = maya.hy4_config_need_gib("41-maya-xs", "standard", 65536, dfly2=True, gpus=3)
+        self.assertAlmostEqual(mgpu_need - base_need, sh3, places=6)
+        for drafting_arg, expect_flag in (("dfly2", "--dfly2"), (None, "--drafting")):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                d = root / "models" / "Hy4.1-Flash-Maya-XS"
+                d.mkdir(parents=True)
+                for rel, raw in body41.items():
+                    nm = Path(rel).name
+                    if nm.endswith(".gguf_file"):
+                        nm = nm[:-len("_file")]
+                    (d / nm).write_bytes(raw)
+                (d / dfly_name).write_bytes(dfly_blob)
+                said, ran, dfly_calls = [], [], []
+                orig_dfly_step = maya.hy4_dfly2_step
+
+                def spy_dfly_step(a_arg, d_arg, q_arg, m_arg=None):
+                    res = orig_dfly_step(a_arg, d_arg, q_arg, m_arg)
+                    dfly_calls.append(res)
+                    return res
+
+                def run(cmd, **kw):
+                    ran.append(cmd)
+                    out = Path(cmd[cmd.index("--out") + 1])
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / "tokenizer").mkdir(parents=True, exist_ok=True)
+                    for _n in ("engram.bin", "tokenizer/vocab.json", "tokenizer/chat_template.jinja"):
+                        (out / _n).write_text("x")
+                    df = cmd[cmd.index("--drafter") + 1] if "--drafter" in cmd else "none"
+                    (out / "hy4.txt").write_text("ok\n" + ("" if df == "none" else "dfly_layers 5\n"))
+                    t_lines = ["file 0 trunk.gguf", "file 1 engram.gguf"]
+                    if df != "none":
+                        t_lines.append(f"file 2 {df}")
+                    (out / "tensors.txt").write_text("\n".join(t_lines) + "\n")
+
+                def fail(*a_f):
+                    raise AssertionError("fail: " + " | ".join(map(str, a_f)))
+
+                with contextlib.ExitStack() as st:
+                    for cm in (
+                        with_manifest(TABLE, man41), patch.object(maya, "ROOT", root),
+                        patch.object(maya, "fail", fail),
+                        patch.object(maya, "hy4_dfly2_step", spy_dfly_step),
+                        patch.object(maya, "step", lambda *a_s: None),
+                        patch.object(maya, "say", lambda *a_s: said.extend(a_s)),
+                        patch.object(maya, "ok", said.append),
+                        patch.object(maya, "warn", said.append),
+                        patch.object(maya, "check_pc", lambda a_c, fam: pc),
+                        patch.object(maya, "gpu_used_mib", return_value={0: 300, 1: 200, 2: 200}),
+                        patch.object(maya, "choose", lambda q_c, i, o, default, yes, *r: default),
+                        patch.object(maya, "mem_gb", return_value=(64.0, 60.0)),
+                        patch.object(maya, "tools_step", lambda a_t: Path("llama")),
+                        patch.object(maya, "build_step", lambda a_b, pc_b, llama, target: {"lib_dirs": []}),
+                        patch.object(maya, "rotational", return_value=False),
+                        patch.object(maya, "configs", return_value=[]),
+                        patch.object(maya, "run", run),
+                        patch.object(maya, "write_run_script", lambda p_w, port: "run"),
+                        patch.object(maya, "ablate_step", lambda *a_ab: None),
+                        patch.object(maya, "offer_download", side_effect=AssertionError("unexpected download")),
+                    ):
+                        st.enter_context(cm)
+                    a_in = args(model="hy4.1-flash-maya-xs", model_dir=str(d), no_vision=True,
+                                drafting=drafting_arg)
+                    maya.model_option(a_in)
+                    cfg = json.loads(maya.set_up_hy4(a_in, {}).read_text())
+                self.assertEqual(len(dfly_calls), 1)
+                self.assertEqual(dfly_calls[0], d / dfly_name)
+                self.assertEqual(ran[-1][ran[-1].index("--drafter") + 1], dfly_name)
+                self.assertTrue(cfg["installer"]["dfly2"])
+                self.assertEqual(cfg["gpu"], [0, 1, 2])
+                self.assertIn(expect_flag, cfg["args"])
 
     def test_dfly2_where_the_engine_loads_it(self):
         # the engine loads the drafter only where its room changes nothing but the experts' places: the setup counts

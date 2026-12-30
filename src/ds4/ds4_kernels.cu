@@ -338,10 +338,10 @@ __device__ __forceinline__ void ds4_st_f16x8(uint16_t* __restrict__ dst, const f
     const __half2 h1 = __float22half2_rn(make_float2(lo.z, lo.w));
     const __half2 h2 = __float22half2_rn(make_float2(hi.x, hi.y));
     const __half2 h3 = __float22half2_rn(make_float2(hi.z, hi.w));
-    std::memcpy(&pack.x, &h0, 4);
-    std::memcpy(&pack.y, &h1, 4);
-    std::memcpy(&pack.z, &h2, 4);
-    std::memcpy(&pack.w, &h3, 4);
+    memcpy(&pack.x, &h0, 4);
+    memcpy(&pack.y, &h1, 4);
+    memcpy(&pack.z, &h2, 4);
+    memcpy(&pack.w, &h3, 4);
     *reinterpret_cast<uint4*>(dst) = pack;
 }
 
@@ -2335,7 +2335,7 @@ __global__ void __launch_bounds__(kThreads) index_score_sdot4_kernel(
             int32_t dot = 0;
 #pragma unroll
             for (int u = 0; u < 8; ++u) {
-#if defined(__gfx906__)
+#if defined(__gfx906__) || defined(__gfx1030__)
                 dot = __builtin_amdgcn_sdot4(qp[u], k_i32[u], dot, false);
 #else
                 const int32_t qa = qp[u], kb = k_i32[u];
@@ -6671,8 +6671,8 @@ __global__ void __launch_bounds__(256) hc_post_inplace4_inv_vec8_kernel(
             if constexpr (kF16Y) {
                 const uint4 yh = *reinterpret_cast<const uint4*>(yt_h + e);
                 __half2 h0, h1, h2, h3;
-                std::memcpy(&h0, &yh.x, 4); std::memcpy(&h1, &yh.y, 4);
-                std::memcpy(&h2, &yh.z, 4); std::memcpy(&h3, &yh.w, 4);
+                memcpy(&h0, &yh.x, 4); memcpy(&h1, &yh.y, 4);
+                memcpy(&h2, &yh.z, 4); memcpy(&h3, &yh.w, 4);
                 const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
                 const float2 f2 = __half22float2(h2), f3 = __half22float2(h3);
                 ya = make_float4(f0.x, f0.y, f1.x, f1.y);
@@ -7479,7 +7479,7 @@ void hc_mix_split_bf16(const float* h, const uint16_t* fn16, int hcdim, int n_mi
 }
 void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
                  cudaStream_t s, uint16_t* x16) {
-    if (hc == 4 && dim <= 8192) {
+    if (hc == 4 && dim <= 8192 && T > 16) {
         if ((dim & 7) == 0 && (((uintptr_t) h | (uintptr_t) x | (uintptr_t) w) & 31u) == 0u &&
             (x16 == nullptr || ((uintptr_t) x16 & 15u) == 0u)) {
             pdl_launch(hc_pre_norm4_vec8_kernel, T, 256, 0, s, h, mix, w, dim, eps, x, x16);
@@ -7504,7 +7504,7 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
                      cudaStream_t s, float* h_inv, float eps,
                      const float* next_pre, const float* next_w, float* next_x, uint16_t* next_x16) {
     if (next_x != nullptr && next_pre != nullptr && hc == 4 && dim <= 8192) {
-        if ((dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h | (uintptr_t) next_x | (uintptr_t) next_w) & 31u) == 0u &&
+        if (T > 16 && (dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h | (uintptr_t) next_x | (uintptr_t) next_w) & 31u) == 0u &&
             (next_x16 == nullptr || ((uintptr_t) next_x16 & 15u) == 0u)) {
             pdl_launch(hc_post_inplace4_inv_vec8_kernel<true>, T, 256, 0, s, y, h, post, comb, dim, h_inv, eps,
                        next_pre, next_w, next_x, next_x16);
@@ -7515,7 +7515,7 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
         return;
     }
     if (h_inv != nullptr && hc == 4) {
-        if (dim <= 8192 && (dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h) & 31u) == 0u) {
+        if (T > 16 && dim <= 8192 && (dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h) & 31u) == 0u) {
             pdl_launch(hc_post_inplace4_inv_vec8_kernel<false>, T, 256, 0, s, y, h, post, comb, dim, h_inv, eps,
                        nullptr, nullptr, nullptr, nullptr);
             return;
@@ -8005,7 +8005,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
             cudaGetDevice(&dev);
             if (!(sdot4_checked.load(std::memory_order_relaxed) >> dev & 1u)) {
                 cudaDeviceProp p{};
-                if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx906", 6) == 0) {
+                if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && (std::strncmp(p.gcnArchName, "gfx906", 6) == 0 || std::strncmp(p.gcnArchName, "gfx1030", 7) == 0)) {
                     sdot4_cap.fetch_or(1ull << dev);
                     std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on sdot4 int8 (DS4_INDEX_SDOT4=1)\n", dev,
                                  p.gcnArchName);
@@ -8092,18 +8092,41 @@ void topk(const float* vals, long long stride, int T, const Rows& r, const int* 
             if (cap == 0) {
                 int optin = 0;
                 cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+                cudaFuncAttributes attr{};
+                const size_t static_smem =
+                    cudaFuncGetAttributes(&attr, topk_merge_kernel) == cudaSuccess ? attr.sharedSizeBytes : (size_t) 0;
 #if defined(MAYA_USE_SYCL)
                 cudaDeviceProp prop{};
                 const size_t hw_slm = cudaGetDeviceProperties(&prop, dev) == cudaSuccess ? prop.sharedMemPerBlock
                                                                                           : (size_t) optin;
-                cap = topk_merge_cap_for(hw_slm, optin > 0 ? (size_t) optin : (size_t) MAYA_SYCL_DYN_SHARED_BYTES);
+                const TopkMergeCapPlan plan =
+                    plan_topk_merge_cap(hw_slm, static_smem, false,
+                                        optin > 0 ? (size_t) optin : (size_t) MAYA_SYCL_DYN_SHARED_BYTES);
+#elif defined(__HIP_PLATFORM_AMD__)
+                const TopkMergeCapPlan plan =
+                    plan_topk_merge_cap(optin > 0 ? (size_t) optin : (size_t) 0, static_smem, true);
 #else
-                cap = topk_merge_cap_for(optin > 0 ? (size_t) optin : (size_t) 0);
+                const TopkMergeCapPlan plan =
+                    plan_topk_merge_cap(optin > 0 ? (size_t) optin : (size_t) 0, static_smem, false);
 #endif
-                if (cudaFuncSetAttribute(topk_merge_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                cap = plan.cap;
+                if (plan.need_optin_attr &&
+                    cudaFuncSetAttribute(topk_merge_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          (int) topk_merge_smem_bytes(cap)) != cudaSuccess) {
-                    cudaGetLastError();
-                    cap = std::min(cap, 4096);
+                    (void) cudaGetLastError();
+                    int fallback = topk_merge_step_down_cap(plan.max_dyn_bytes, cap, 256);
+                    if (fallback >= cap) fallback = (cap > 256) ? ((cap - 1) & ~255) : cap;
+                    bool ok = false;
+                    for (int try_cap = fallback; try_cap >= 4096 && try_cap < cap; try_cap -= 256) {
+                        if (cudaFuncSetAttribute(topk_merge_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                 (int) topk_merge_smem_bytes(try_cap)) == cudaSuccess) {
+                            cap = try_cap;
+                            ok = true;
+                            break;
+                        }
+                        (void) cudaGetLastError();
+                    }
+                    if (!ok) cap = std::min(cap, 4096);
                 }
                 merge_cap[dev & 63].store(cap, std::memory_order_relaxed);
             }
@@ -9781,7 +9804,7 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
         const int t0 = p0 / r4, nt = (p1 - p0) / r4;
         if (nt <= 0) return;
         const bool pn = hc->next_x != nullptr && hc->next_pre != nullptr;
-        const bool vec8 = hc->dim <= 8192 && (hc->dim & 7) == 0 && (((uintptr_t) y16 & 15u) == 0u) &&
+        const bool vec8 = nt > 16 && hc->dim <= 8192 && (hc->dim & 7) == 0 && (((uintptr_t) y16 & 15u) == 0u) &&
                           (((uintptr_t) hc->h & 31u) == 0u) &&
                           (!pn || ((((uintptr_t) hc->next_x | (uintptr_t) hc->next_w) & 31u) == 0u &&
                                    (hc->next_x16 == nullptr || ((uintptr_t) hc->next_x16 & 15u) == 0u)));

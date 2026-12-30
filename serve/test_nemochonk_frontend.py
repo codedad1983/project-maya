@@ -904,6 +904,179 @@ class TestNemoChonkFrontend(unittest.TestCase):
         self.assertEqual(norm["thinking_budget"], 256)
         self.assertEqual(norm["answer_reserve"], 512)
 
+    def test_issue_2235_array_args_missing_brace_control_chars_and_multi_calls(self):
+        # Issue #2235: non-string values (arrays/objects/primitives) must not silently collapse to {}
+        # when the closing brace is missing at EOS, before a second [TOOL_CALLS], or when a command
+        # string inside an array contains literal control characters like newline or tab.
+        cases = [
+            (
+                "missing_closing_brace_array",
+                'I will inspect the workspace.[TOOL_CALLS]run_commands[ARGS]{"commands": ["pwd && ls -la"]\n',
+                "I will inspect the workspace.",
+                [("run_commands", {"commands": ["pwd && ls -la"]})],
+            ),
+            (
+                "literal_newline_and_tab_in_array_string",
+                'Running script.[TOOL_CALLS]run_commands[ARGS]{"commands": ["printf a\n\tprintf b"]}',
+                "Running script.",
+                [("run_commands", {"commands": ["printf a\n\tprintf b"]})],
+            ),
+            (
+                "two_calls_second_missing_brace",
+                'Checking both.[TOOL_CALLS]run_commands[ARGS]{"commands": ["pwd"]}'
+                '[TOOL_CALLS]run_commands[ARGS]{"commands": ["git status"]',
+                "Checking both.",
+                [("run_commands", {"commands": ["pwd"]}), ("run_commands", {"commands": ["git status"]})],
+            ),
+            (
+                "two_calls_first_missing_brace_before_second",
+                'Checking both.[TOOL_CALLS]run_commands[ARGS]{"commands": ["pwd"]'
+                '[TOOL_CALLS]run_commands[ARGS]{"commands": ["git status"]}',
+                "Checking both.",
+                [("run_commands", {"commands": ["pwd"]}), ("run_commands", {"commands": ["git status"]})],
+            ),
+            (
+                "primitive_missing_closing_brace_at_eof",
+                'Counting.[TOOL_CALLS]step[ARGS]{"n": 42',
+                "Counting.",
+                [("step", {"n": 42})],
+            ),
+            (
+                "legitimate_empty_args_call",
+                'Done.[TOOL_CALLS]submit_and_exit[ARGS]{}',
+                "Done.",
+                [("submit_and_exit", {})],
+            ),
+        ]
+        for label, stream, exp_content, exp_calls in cases:
+            for chunk in (1, 3, 11, len(stream)):
+                with self.subTest(case=label, chunk=chunk):
+                    p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                    evs = []
+                    for i in range(0, len(stream), chunk):
+                        evs.extend(p.feed(stream[i:i + chunk]))
+                    evs.extend(p.finish())
+                    self.assertEqual("".join(e.text for e in evs if e.kind == "content"), exp_content)
+                    self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"], exp_calls)
+
+    def test_issue_2235_broken_call_never_fabricates_empty_arguments(self):
+        # A truncated or syntactically broken call before any value parses must fall back to text,
+        # never emit a silent ToolCall with arguments={}.
+        for bad in (
+            'Let me run it.[TOOL_CALLS]run_commands[ARGS]{"commands": ["unterminated',
+            'Let me run it.[TOOL_CALLS]run_commands[ARGS]{"commands" ["pwd"]}',
+        ):
+            for chunk in (1, 5, len(bad)):
+                with self.subTest(bad=bad, chunk=chunk):
+                    p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                    evs = []
+                    for i in range(0, len(bad), chunk):
+                        evs.extend(p.feed(bad[i:i + chunk]))
+                    evs.extend(p.finish())
+                    self.assertEqual([e for e in evs if e.kind == "tool_call"], [])
+                    self.assertIn("run_commands", "".join(e.text for e in evs if e.kind == "content"))
+
+    def test_issue_2235_openai_and_anthropic_streams_preserve_arguments(self):
+        from serve.server import anthropic_events, openai_chunks
+        sp = self.tok.special_tokens
+        gen = (
+            [sp["[THINK]"]] + self.tok.encode("Plan: run pwd and echo") + [sp["[/THINK]"]] +
+            self.tok.encode("Running commands now.") +
+            [sp["[TOOL_CALLS]"]] + self.tok.encode("run_commands") + [sp["[ARGS]"]] +
+            self.tok.encode('{"commands": ["pwd\nls"]') +
+            [sp["</s>"]]
+        )
+        svc = Service(MockEng(gen), self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        req = {
+            "messages": [{"role": "user", "content": "check"}],
+            "tools": [{"type": "function", "function": {
+                "name": "run_commands",
+                "parameters": {"type": "object", "properties": {"commands": {"type": "array", "items": {"type": "string"}}}},
+            }}],
+            "stream": True,
+        }
+        m, t, kw = openai_to_messages(req, nemochonk=True)
+        ids, thinking, mnew = svc.prepare(m, t, kw, 256)
+
+        # OpenAI /v1/chat/completions stream
+        chunks = [c for c in openai_chunks(svc, req, ids, thinking, t, mnew, threading.Event()) if c is not None]
+        arg_parts = []
+        names = []
+        for c in chunks:
+            for tc in (c["choices"][0]["delta"].get("tool_calls") or []):
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    names.append(fn["name"])
+                if "arguments" in fn:
+                    arg_parts.append(fn["arguments"])
+        self.assertEqual(names, ["run_commands"])
+        self.assertEqual(json.loads("".join(arg_parts)), {"commands": ["pwd\nls"]})
+
+        # Anthropic /v1/messages stream
+        evs = [e for e in anthropic_events(svc, {"model": "nemochonk-nano-95b"}, ids, thinking, t, mnew, threading.Event())
+               if e is not None]
+        json_parts = [e[1]["delta"]["partial_json"] for e in evs
+                      if e[0] == "content_block_delta" and e[1]["delta"].get("type") == "input_json_delta"]
+        tool_starts = [e[1]["content_block"]["name"] for e in evs
+                       if e[0] == "content_block_start" and e[1]["content_block"].get("type") == "tool_use"]
+        self.assertEqual(tool_starts, ["run_commands"])
+        self.assertEqual(json.loads("".join(json_parts)), {"commands": ["pwd\nls"]})
+
+    def test_issue_2290_malformed_call_preserves_sibling_valid_calls(self):
+        # Issue #2290: a malformed JSON argument (e.g. a stray key inside an array) in one [TOOL_CALLS]
+        # must not swallow subsequent valid [TOOL_CALLS] in the same turn.
+        stream = (
+            "I will inspect the parser."
+            '[TOOL_CALLS]run_commands[ARGS]{"commands": ["pwd", "description": "Inspect layout"]}'
+            '[TOOL_CALLS]read_files[ARGS]{"files": [{"path": "src/a.py"}, {"path": "src/b.py"}]}'
+            '[TOOL_CALLS]run_commands[ARGS]{"commands": ["git status"]}'
+        )
+        expected_calls = [
+            ("read_files", {"files": [{"path": "src/a.py"}, {"path": "src/b.py"}]}),
+            ("run_commands", {"commands": ["git status"]}),
+        ]
+        for chunk in (1, 3, 17, len(stream)):
+            with self.subTest(chunk=chunk):
+                p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                evs = []
+                for i in range(0, len(stream), chunk):
+                    evs.extend(p.feed(stream[i:i + chunk]))
+                evs.extend(p.finish())
+                self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                                 expected_calls)
+                content = "".join(e.text for e in evs if e.kind == "content")
+                self.assertIn("I will inspect the parser.", content)
+                self.assertIn("run_commands", content)
+                self.assertNotIn("read_files", content)
+
+        # Truncated string inside a broken call before a valid sibling (missing closing brace at EOF)
+        # still recovers the valid sibling at finish(), while a valid array string containing literal
+        # "[TOOL_CALLS]" stays intact across single-char streaming.
+        trunc = (
+            '[TOOL_CALLS]run_commands[ARGS]{"commands": ["unterminated'
+            '[TOOL_CALLS]read_files[ARGS]{"files": [{"path": "src/a.py"}]'
+        )
+        for chunk in (1, 7, len(trunc)):
+            with self.subTest(case="trunc", chunk=chunk):
+                p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                evs = []
+                for i in range(0, len(trunc), chunk):
+                    evs.extend(p.feed(trunc[i:i + chunk]))
+                evs.extend(p.finish())
+                self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                                 [("read_files", {"files": [{"path": "src/a.py"}]})])
+
+        quoted = '[TOOL_CALLS]run_commands[ARGS]{"commands": ["echo [TOOL_CALLS]"]}'
+        for chunk in (1, 5, len(quoted)):
+            with self.subTest(case="quoted", chunk=chunk):
+                p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                evs = []
+                for i in range(0, len(quoted), chunk):
+                    evs.extend(p.feed(quoted[i:i + chunk]))
+                evs.extend(p.finish())
+                self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                                 [("run_commands", {"commands": ["echo [TOOL_CALLS]"]})])
+
 
 if __name__ == "__main__":
     unittest.main()

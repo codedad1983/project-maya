@@ -26,6 +26,8 @@ import threading
 import time
 from pathlib import Path
 
+from serve import gpu_map
+
 PLAN_TIMEOUT_S = 180
 PLAN_SETTLE_S = 90   # (back on both GPUs: how long the NVIDIA card may take to free the front's memory)
 SPLIT_HOST = "127.0.0.1"   # the split's two engines always run on the same PC
@@ -159,6 +161,26 @@ def _skip_managed_partner(cfg: dict) -> bool:
     return not cfg.get("mixed_exe") and os.environ.get("MAYA_MIXED_SKIP_MANAGED") == "1"
 
 
+def _ds4_helper_multi_gpu_why(cfg: dict, eng: str | None) -> str | None:
+    """DS4 helper mode only supports a single-GPU lead unless cold TP helper opt-in (MAYA_DS4_RHELPER_TP=1) is set."""
+    if eng != "maya-ds4":
+        return None
+    mode = str(cfg.get("mixed_mode", MODE)).lower()
+    if mode not in ("helper", "split"):
+        mode = MODE
+    if mode != "helper":
+        return None
+    if len(cfg.get("gpu") or []) <= 1:
+        return None
+    experts = str(cfg.get("mixed_helper_experts", "hot")).lower()
+    if experts not in ("hot", "cold"):
+        experts = "hot"
+    tp_env = (os.environ.get("MAYA_DS4_RHELPER_TP") or os.environ.get("DS4_RHELPER_TP") or "").strip()
+    if experts == "cold" and tp_env not in ("", "0"):
+        return None
+    return "a lead of one GPU only in helper mode (set MAYA_DS4_RHELPER_TP=1 with mixed_helper_experts \"cold\", or mixed_mode \"split\")"
+
+
 def auto_found(cfg: dict) -> bool:
     """Two GPUs found for a config that does not set "mixed_gpus": Linux, a supported CUDA+AMD pair
     (DeepSeek on HIP + NVIDIA CUDA card; or NemoChonk on HIP + NVIDIA CUDA card OR CUDA + AMD HIP GPU)
@@ -168,6 +190,8 @@ def auto_found(cfg: dict) -> bool:
         return False
     ok, _ = _pair_ok(cfg, eng)
     if not ok:
+        return False
+    if _ds4_helper_multi_gpu_why(cfg, eng):
         return False
     partner_ok = amd_listed() if cfg.get("backend") == "cuda" else nvidia_listed()
     return partner_ok and Path(helper_exe(cfg)).is_file()
@@ -185,6 +209,9 @@ def why_not(cfg: dict) -> str | None:
         return f"not for {ENGINES[eng]} yet: its engine runs on the AMD GPU alone for now (its two-GPU run comes later)"
     if int(cfg.get("parallel") or 1) > 1:
         return "not with --parallel"
+    mg_why = _ds4_helper_multi_gpu_why(cfg, eng)
+    if mg_why:
+        return mg_why
     if cfg.get("backend") == "cuda":
         if not amd_listed():
             return "no AMD ROCm/HIP GPU found"
@@ -253,6 +280,10 @@ def config_of(cfg: dict) -> dict | None:
     if experts not in ("hot", "cold"):
         print(f"[maya] two GPUs: mixed_helper_experts {experts!r} is not \"hot\" or \"cold\" - hot", flush=True)
         experts = "hot"
+    mg_why = _ds4_helper_multi_gpu_why(cfg, eng)
+    if mg_why:
+        print(f"[maya] two GPUs (mixed_gpus): {mg_why} - this config runs on the AMD GPU alone", flush=True)
+        return None
     return {"engine": eng, "lead_backend": "hip", "helper_backend": "cuda",
             "layers": layers, "exe": cuda_exe(cfg), "gpu": int(cfg.get("mixed_gpu", 0)), "mode": mode,
             "experts": experts, "cpus": cpu_list(cfg.get("mixed_helper_cpus"))}
@@ -323,6 +354,22 @@ def plan(exe: str, pack: str, env: dict, cwd: str | None) -> tuple[int, str]:
     return int(m.group(1)), m.group(2)
 
 
+def _helper_vram(log, start: int) -> dict | None:
+    """The DS4 helper flushes its VRAM line just before signalling ready. Read this launch's tail once."""
+    try:
+        end = os.fstat(log.fileno()).st_size
+        offset = max(start, end - 65536)
+        tail = os.pread(log.fileno(), max(0, end - offset), offset)
+    except OSError:
+        return None
+    for raw in reversed(tail.splitlines()):
+        if raw.startswith(b"VRAM "):
+            row = gpu_map.parse(raw.decode("ascii", "replace"))
+            if row and row.get("pci") and "helper" in row:
+                return row
+    return None
+
+
 def engine_class(base, wait_gpu_release):
     """The server's engine class for a two-GPU config: `base` (StrataEngine) with the second engine beside it."""
 
@@ -341,9 +388,10 @@ def engine_class(base, wait_gpu_release):
                     return
                 except Unavailable as e:
                     p = getattr(self, "proc", None)   # (a front that started: ended before the AMD GPU loads alone)
-                    if p is not None and p.poll() is None:
-                        p.kill()
-                        p.wait(timeout=20)
+                    if p is not None:
+                        if p.poll() is None:
+                            p.kill()
+                            p.wait(timeout=20)
                         wait_gpu_release(p.pid)
                     self._stop_part()
                     self._fall(str(e), e.again)
@@ -467,10 +515,6 @@ def engine_class(base, wait_gpu_release):
                         pass   # (a CPU that is not there: the engine runs on all, as without the setting)
             part_log = (str(Path(log).with_suffix("")) + ".helper.log") if log else os.devnull
             self.part_log = part_log
-            with open(part_log, "a", encoding="utf-8") as plog:
-                self.part = subprocess.Popen([m["exe"], "--pack", pack, "--serve", *HELPER_ARGS], cwd=cwd,
-                                             stdin=subprocess.DEVNULL, stdout=plog, stderr=subprocess.STDOUT, env=henv,
-                                             preexec_fn=helper_pre)
             lenv = run_env_clean(env or os.environ)
             for k_, v_ in lead_env.items():
                 lenv.setdefault(k_, v_)   # (the config's env wins: a switch can be turned off for a test)
@@ -478,15 +522,21 @@ def engine_class(base, wait_gpu_release):
             what = "the experts its VRAM does not hold" if m.get("experts") == "cold" else "its most-routed experts"
             print(f"[maya] two GPUs: the model on the AMD GPU, the NVIDIA card computes {what} for it"
                   f"{' on CPUs ' + ','.join(map(str, cpus)) if cpus else ''} (its log: {part_log})", flush=True)
-            ready = threading.Event()
-            threading.Thread(target=self._watch_load, args=(ready,), daemon=True).start()
-            try:
-                base.__init__(self, exe, list(args), cwd, log, lenv)
-            except RuntimeError as e:
-                why = "the NVIDIA card's engine stopped while loading" if self.part.poll() is not None else str(e)
-                raise Unavailable(f"{why} (logs: {log}, {part_log})") from None
-            finally:
-                ready.set()
+            with (open(part_log, "a+b") if log else tempfile.TemporaryFile()) as plog:
+                start = os.fstat(plog.fileno()).st_size
+                self.part = subprocess.Popen([m["exe"], "--pack", pack, "--serve", *HELPER_ARGS], cwd=cwd,
+                                             stdin=subprocess.DEVNULL, stdout=plog, env=henv, preexec_fn=helper_pre,
+                                             stderr=subprocess.STDOUT if log else subprocess.DEVNULL)
+                ready = threading.Event()
+                threading.Thread(target=self._watch_load, args=(ready,), daemon=True).start()
+                try:
+                    base.__init__(self, exe, list(args), cwd, log, lenv)
+                except RuntimeError as e:
+                    why = "the NVIDIA card's engine stopped while loading" if self.part.poll() is not None else str(e)
+                    raise Unavailable(f"{why} (logs: {log}, {part_log})") from None
+                finally:
+                    ready.set()
+                self.helper_vram = _helper_vram(plog, start)
             self.mixed_on = True
             self.helper_mode = True
             self.info["mixed_gpus"] = "helper"
@@ -597,9 +647,10 @@ def engine_class(base, wait_gpu_release):
                 except Unavailable as e:
                     self.spawn = spawn
                     p = getattr(self, "proc", None)
-                    if p is not None and p.poll() is None:
-                        p.kill()
-                        p.wait(timeout=20)
+                    if p is not None:
+                        if p.poll() is None:
+                            p.kill()
+                            p.wait(timeout=20)
                         wait_gpu_release(p.pid)
                     self._stop_part()
                     self._fall(str(e), e.again)
